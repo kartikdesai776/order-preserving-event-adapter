@@ -51,6 +51,7 @@ const cover = `<section class="text cover">
   <h1>Contact Event Adapter</h1>
   <p class="sub">System Design Question 2: Order-Preserving Event Adapter. Candidate submission.</p>
   <p>This is a <b>design</b> submission: diagrams, contracts, pseudocode and data models. Nothing in it has been implemented, deployed or load-tested; the capacity figures are calculations from the brief's constraints and the stated assumptions.</p>
+  <p><b>How to read it:</b> the summary (page 2) and the two-page explanation (section 5) are the core answer. Sections 1–4 and 6 are the supporting detail.</p>
   <h2>Contents</h2>
   <ol>
     <li>Summary (next page)</li><li>Component diagram</li><li>Normal-flow sequence</li><li>Poison-message sequence (C123)</li>

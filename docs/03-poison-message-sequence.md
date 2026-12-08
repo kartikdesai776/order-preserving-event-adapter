@@ -86,3 +86,15 @@ sequenceDiagram
 **Bounds.** At most 10,000 held events per customer (soft cap: page, never drop) and 500k rows per tenant (hard cap: only that tenant pauses). A provider outage never parks anyone; that backlog stays in Kafka.
 
 **Timing.** Reading the 20,000 events takes well under a second. Delivery is set by the provider rate: about 220 s if all 20,000 belong to C123's tenant and it has no other traffic, about 22 s if they are spread across 10 tenants. C123 adds nothing to either figure.
+
+## Operator runbook: telling the failure types apart
+
+| Symptom | Signals to check | Likely cause | Action |
+|---|---|---|---|
+| `parked_customers` rising, `validation_failures_total` rising, DLQ rate up | Top `reason.code` and `templateId` in `GET /v1/tenants/{tenantId}/parked` | Invalid events, often one bad template deploy | Fix the template or the producer, then a bulk `parked:retry` filtered by `reasonCode` and `templateId` (dry run first) |
+| `consumer_lag_seconds` rising, token bucket saturated at 90 rps, few 429s | Lag per tenant group vs inflow | Backlog: demand above the tenant's rate | None if it drains (`backlog / (90 − tenant inflow)`); if sustained above 90/s, raise the provider quota (A2) |
+| `provider_responses_total{429}` rising or `circuit_state` open | 429 ratio, `Retry-After`, probe results | Provider throttling or outage | No action on events; nothing is parked. Contact the provider if the circuit is open more than 5 min |
+| One customer blocked more than 1 h | `customer_blocked_duration`, `GET .../parked/{customerId}` | A single poison event (as C123/E2) | RETRY after a fix, or REPLACE or SKIP with an approver |
+| Outbox oldest row more than 60 s | Outbox age and size vs the 250,000 cap | Kafka publication failing | Check MSK health; consumption pauses at 80% of the cap automatically |
+
+Dashboards: one per tenant group, showing lag, token use, the response mix, circuit state, parked customers by reason, and outbox age.

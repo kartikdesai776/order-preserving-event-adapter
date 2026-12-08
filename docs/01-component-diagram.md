@@ -40,3 +40,14 @@
 - **Adapter → provider:** public HTTPS with OAuth2 from a fixed egress IP.
 - **Operator → Operator API:** SSO with tenant-scoped RBAC.
 - **Internal hops:** IRSA workload identity and TLS. Data at rest is encrypted with AWS KMS.
+
+## Security threats and controls
+
+| Threat | Control | Where |
+|---|---|---|
+| A rogue producer injects or spoofs contact events | MSK IAM auth and ACLs: only the CRM principal can produce; `source` allowlist; schema validation | Kafka consumer group, Schema validator |
+| A compromised pod or stolen credentials call the provider | IRSA per workload; per-tenant OAuth2 client credentials in Secrets Manager, rotated; fixed egress IP the provider allowlists | Provider API client |
+| A tenant's operator sees or changes another tenant's customers | Tenant-scoped RBAC: the token's `tenants` claim must match `{tenantId}` in every path (`403 TENANT_NOT_AUTHORISED`) | Operator API |
+| One operator replays or replaces messages alone | Four-eyes approval for REPLACE, SKIP, REDELIVER and bulk retry; dry runs; every action in the append-only `operator_audit` (INSERT grant only) | Operator API, Aurora |
+| Personal data leaks through logs, traces or the DLQ | `parameters` are never logged or traced; operator views are redacted by default; KMS encryption at rest; restricted ACL on the DLQ | All components |
+| Tampering with delivery state, or a stale pod writing late | Epoch-fenced transitions; the ledger is the system of record; `DUPLICATE_CONFLICT` pages on any payload change under the same id | Aurora, Parked-customer manager |
