@@ -41,5 +41,30 @@
       "IN_FLIGHT",
       "transitionSeq"
     ]
+  },
+  "docs/03-sequence-poison.md": {
+    "mermaid": 1,
+    "mustContain": [
+      "C123",
+      "E1",
+      "E2",
+      "E3",
+      "20,000",
+      "TEMPLATE_PARAM_MISSING",
+      "epoch",
+      "parked_customer",
+      "contact.events.dlq.v1",
+      "blockedByEventId",
+      "RETRY",
+      "REPLACE",
+      "SKIP",
+      "approver",
+      "RELEASE_REQUESTED",
+      "oldest_parked_age",
+      "outbox",
+      "terminal=false",
+      "transitionSeq",
+      "customer_blocked_duration"
+    ]
   }
 }
