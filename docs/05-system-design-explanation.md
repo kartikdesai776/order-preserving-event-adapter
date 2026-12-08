@@ -1,6 +1,6 @@
 # Contact Event Adapter: Ordering, Scaling and Recovery
 
-**Scope:** one integration service between Kafka (Amazon MSK) and the provider, plus its immediate dependencies (Aurora, Redis, Glue Schema Registry, Secrets Manager/KMS). The CRM and provider are not redesigned. Detail is in [01](01-component-diagram.md), [02](02-sequence-normal.md), [03](03-sequence-poison.md) and [04](04-contracts.md).
+**Scope:** one integration service between Kafka (Amazon MSK) and the provider, plus its immediate dependencies (Aurora, Redis, Glue Schema Registry, Secrets Manager/KMS). The CRM and provider are not redesigned. Detail is in [01](01-component-diagram.md), [02](02-normal-flow-sequence.md), [03](03-poison-message-sequence.md) and [04](04-event-contracts-and-json.md).
 
 ## Ordering
 

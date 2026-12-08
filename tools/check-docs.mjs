@@ -67,7 +67,7 @@ function checkFile(file, req) {
 }
 
 function briefCoverage() {
-  const map = 'docs/06-design-question-map.md';
+  const map = 'docs/06-requirement-mapping.md';
   if (!existsSync(map)) return fail(map, 'file missing (brief coverage)');
   const mapText = readFileSync(map, 'utf8');
   const firstCells = mapText.split('\n').filter((l) => l.startsWith('|')).map((l) => l.split('|')[1]?.trim() ?? '');

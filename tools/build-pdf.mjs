@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Renders docs/05-explanation.md to submission/explanation.pdf (A4) and enforces the page limit.
+// Renders docs/05-system-design-explanation.md to docs/05-system-design-explanation.pdf (A4) and enforces the page limit.
 // Usage: node tools/build-pdf.mjs [--max-pages 2]
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
@@ -7,8 +7,8 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { marked } from 'marked';
 
-const SRC = 'docs/05-explanation.md';
-const OUT = resolve('submission/explanation.pdf');
+const SRC = 'docs/05-system-design-explanation.md';
+const OUT = resolve('docs/05-system-design-explanation.pdf');
 const EDGE = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
 const i = process.argv.indexOf('--max-pages');
 const maxPages = i >= 0 ? Number(process.argv[i + 1]) : 2;

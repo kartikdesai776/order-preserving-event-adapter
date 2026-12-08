@@ -8,11 +8,11 @@ This repo designs the integration service that consumes CRM customer-contact eve
 |---|---|---|
 | — | The brief (verbatim) | [docs/brief.md](docs/brief.md) |
 | 1 | Component diagram | [docs/01-component-diagram.md](docs/01-component-diagram.md) |
-| 2 | Normal-flow sequence | [docs/02-sequence-normal.md](docs/02-sequence-normal.md) |
-| 3 | Poison-message sequence (C123) | [docs/03-sequence-poison.md](docs/03-sequence-poison.md) |
-| 4 | Contracts, sample input and output JSON, data models | [docs/04-contracts.md](docs/04-contracts.md) |
-| 5 | Two-page explanation: ordering, scaling, recovery | [docs/05-explanation.md](docs/05-explanation.md) ([PDF](submission/explanation.pdf)) |
-| 6 | Map from every brief item to its answer | [docs/06-design-question-map.md](docs/06-design-question-map.md) |
+| 2 | Normal-flow sequence | [docs/02-normal-flow-sequence.md](docs/02-normal-flow-sequence.md) |
+| 3 | Poison-message sequence (C123) | [docs/03-poison-message-sequence.md](docs/03-poison-message-sequence.md) |
+| 4 | Contracts, sample input and output JSON, data models | [docs/04-event-contracts-and-json.md](docs/04-event-contracts-and-json.md) |
+| 5 | Two-page explanation: ordering, scaling, recovery | [docs/05-system-design-explanation.md](docs/05-system-design-explanation.md) ([PDF](docs/05-system-design-explanation.pdf)) |
+| 6 | Map from every brief item to its answer | [docs/06-requirement-mapping.md](docs/06-requirement-mapping.md) |
 | — | Design spec (full reasoning) | [docs/superpowers/specs/2026-12-08-contact-event-adapter-design.md](docs/superpowers/specs/2026-12-08-contact-event-adapter-design.md) |
 
 ## Key decisions
