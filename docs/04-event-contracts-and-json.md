@@ -496,7 +496,7 @@ Content-Type: application/json
 
 { "externalRef": "C123", "channel": "SMS", "template": { "id": "appt_reminder", "version": "7" },
   "parameters": { "firstName": "Asha", "appointmentDate": "2026-12-12", "clinic": "Leeds Central" },
-  "sequence": 41 }        // = dispatchSeq for C123; sent only if the provider supports ordering tokens (A3, P4)
+  "sequence": 12 }        // = dispatchSeq for C123 (the adapter's own counter, independent of customersequence 41); sent only if the provider supports ordering tokens (A3, P4)
 
 202 Accepted  { "messageId": "msg_8f2d91c4" }
 429 Too Many Requests  Retry-After: 2
@@ -567,7 +567,7 @@ delivery_ledger (
   status text CHECK (status IN ('RECEIVED','IN_FLIGHT','DELIVERED','SUPPRESSED_NO_CONSENT','REJECTED','PARKED','SKIPPED')),
   attempts int, provider_message_id text, last_error_code text,
   kafka_partition int, kafka_offset bigint, version int,           -- version = transitionSeq
-  created_at timestamptz, updated_at timestamptz )                 -- retained 30 days
+  created_at timestamptz, updated_at timestamptz )                 -- retained 30 days after a terminal status; rows of parked events are exempt until released
 
 customer_state ( tenant_id text, customer_id text, last_accepted_seq bigint, next_dispatch_seq bigint, PK (tenant_id, customer_id) )
 

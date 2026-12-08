@@ -17,14 +17,14 @@ sequenceDiagram
 
   CRM->>IN: publish E1 (key C123, idempotent producer, acks=all)
   IN-->>CRM: ack: E1 stored at partition 17, offset 2001
-  IN->>AD: consumer group poll returns E1 (partition owner, lease epoch 7)
+  IN->>AD: group contact-adapter.tenant-retail-uk poll returns E1 (partition owner, lease epoch 7). The group reads all 48 partitions, other tenants' events are marked done unprocessed
   AD->>AD: Schema validator: envelope + data vs Glue Schema Registry, extract canonical id
   AD->>DB: Dedup / delivery-ledger lookup by id
   DB-->>AD: no row, so a new event
   AD->>AD: C123 not parked, Event transformer: Template catalog cache (appt_reminder@7), consent GRANTED, build provider request
   AD->>RL: take 1 token (tenant bucket 90 rps, burst 10)
   RL-->>AD: granted
-  AD->>DB: fenced write: ledger E1 RECEIVED (version 1), then IN_FLIGHT (version 2), dispatchSeq 41, WHERE lease epoch = 7
+  AD->>DB: fenced write: ledger E1 RECEIVED (version 1), then IN_FLIGHT (version 2), dispatchSeq 12, WHERE lease epoch = 7
   DB-->>AD: ok, fence passed, dispatch allowed
   AD->>PR: POST /v1/messages, Idempotency-Key E1 id, traceparent, OAuth2 bearer
   alt 429 Too Many Requests (throttling, not a failure)

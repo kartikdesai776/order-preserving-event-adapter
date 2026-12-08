@@ -130,7 +130,7 @@ AWS, chosen as the cloud:
 
      The race in which Pod A sends E1, loses ownership, and Pod B moves on to E2 while E1 is still executing is resolved by **P2**: Pod B can't get a final answer for E1 until the provider has finished E1. So E2 is only sent after E1 has been accepted (P3), and acceptance order stays E1 → E2.
      - `dispatchSeq` is a per-customer counter (`customer_state.next_dispatch_seq`) assigned in the fenced `→ IN_FLIGHT` transaction and stored on the ledger row. It is sent as `sequence` when the provider supports P4.
-  4. **Self-fencing pods.** A pod that can't renew its lease heartbeat within 10 s (the Kafka `session.timeout.ms` is 15 s) stops all dispatching straight away. Combined with the 5 s HTTP timeout, the longest zombie window is shorter than the time the new owner needs to be assigned.
+  4. **Self-fencing pods.** A pod that can't renew its lease heartbeat within 10 s (the Kafka `session.timeout.ms` is 15 s) stops all dispatching straight away. With the 5 s HTTP timeout, the longest zombie window (10 s + 5 s) is no longer than the 15 s session timeout. Any overlap that remains is covered by rule 3: the new owner reconciles `IN_FLIGHT` before advancing.
   - **The guarantee and its limits:** per-customer acceptance order and at-most-once acceptance hold if, and only if, the provider meets P1–P3 (A3). With P4 the provider enforces order itself. Rules 1, 2 and 4 make a reconcile rare: it only happens on a crash or a missed heartbeat, never on a clean rebalance or a deploy. Rule 3 makes it safe. Without P2, the residual risk is one possible duplicate or reorder per affected customer per unclean rebalance. This is stated, not hidden.
 
 ### 7.3 Failure classification and handling
@@ -274,7 +274,7 @@ The final deliverable shows sample JSON for E1 (`DELIVERED`), E2 (`REJECTED`, pa
 - **Service identity.** IRSA roles per workload. MSK uses IAM auth with ACLs: the adapter may only READ the input topic and its consumer group, and WRITE the results and DLQ topics. Only the CRM principal can produce to the input topic.
 - **Provider authorisation.** OAuth2 client credentials per tenant, held in Secrets Manager and rotated. TLS 1.2+ egress through a fixed NAT IP that the provider can allowlist.
 - **Validation.** Schema validation against the registry, size caps, and enum and format checks. The `source` field is checked against an allowlist.
-- **Sensitive data.** `parameters` may contain PII. Logs and traces carry IDs only, never parameter values. Aurora, MSK and Redis are encrypted with KMS. The DLQ and parked payloads are access-restricted and have 30-day retention. Operator views are redacted by default.
+- **Sensitive data.** `parameters` may contain PII. Logs and traces carry IDs only, never parameter values. Aurora, MSK and Redis are encrypted with KMS. The DLQ and parked payloads are access-restricted. DLQ copies and ledger rows with a terminal status are kept 30 days; parked customers, their `parked_event` rows and those events' ledger rows are exempt from expiry until released, so a held event is never dropped by retention. Operator views are redacted by default.
 - **Audit.** An append-only `operator_audit` table (no UPDATE or DELETE grants) records actor, action, before and after state, reason and approver. CloudTrail covers infrastructure access.
 
 ## 10. Observability: telling backlog, provider throttling and invalid events apart

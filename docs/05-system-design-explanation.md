@@ -19,7 +19,7 @@
 
 | Concern | Decision |
 |---|---|
-| Rate limit and tenants | The provider allows 100 requests/s per tenant; we use **90 rps** (burst 10) from a shared Redis token bucket, one token per HTTP attempt, AIMD on 429. One consumer group per tenant (`contact-adapter.<tenantId>`, at most 10), so a throttled tenant pauses only itself. |
+| Rate limit and tenants | The provider allows 100 requests/s per tenant; we use **90 rps** (burst 10) from a shared Redis token bucket, one token per HTTP attempt, AIMD on 429. One consumer group per tenant (`contact-adapter.<tenantId>`, at most 10) reads **all 48 partitions** of the shared topic, processes only its own tenant's events and marks the others done unprocessed, so a throttled tenant pauses only itself. Trade-off: every group reads the whole topic (up to 10× Kafka reads, ~10k records/s at peak); the tenant router removes this. |
 | Peak vs sustained | 1,000/s is a **temporary peak**. The aggregate ceiling is 10 × 90 = **900 rps**. **Sustained** aggregate demand must stay < 900/s, and each tenant < 90/s; else a higher quota is needed (lag alerts). |
 | Burst (3,000/s for 2 min) | **360,000** events arrive; 10,800 are delivered meanwhile (90/s), so the **backlog** is about **349,200** events of Kafka lag, draining at **backlog / (90 − tenant inflow)**: about 65 min if the tenant is otherwise idle. |
 | Outage (30 min) | Circuit opens, partitions pause; nothing is parked, dead-lettered or written to the outbox. Worst case in Kafka: **1.8M** events (~2 GB) at the 1,000/s peak, **2.04M** (~2.1 GB) with an overlapping burst; 7-day retention. Drains at **backlog / (900 − aggregate inflow)** (per tenant: 90 − tenant inflow), e.g. ~85 min at 500/s. |
@@ -48,7 +48,7 @@
 ## Security
 
 - **Identity:** IRSA; MSK IAM auth with least-privilege ACLs (only the CRM principal produces). **Provider:** per-tenant OAuth2 credentials in Secrets Manager, TLS 1.2+, fixed egress IP. **Validation:** schema registry, `source` allowlist, size caps.
-- **Data:** PII in `parameters` is never logged. KMS encryption at rest. Parked and DLQ data are restricted, with 30-day retention.
+- **Data:** PII in `parameters` is never logged. KMS encryption at rest. Parked and DLQ data are restricted. DLQ copies and resolved rows are kept 30 days; parked rows are exempt until released, never expired.
 - **Operators:** SSO with tenant-scoped RBAC, four-eyes approval for REPLACE, SKIP and REDELIVER, and an append-only `operator_audit`.
 
 ## Observability

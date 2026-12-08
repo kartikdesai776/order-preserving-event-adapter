@@ -18,7 +18,7 @@
 
 | Component | Responsibility |
 |---|---|
-| **Kafka consumer group** `contact-adapter.<tenantId>` | One per tenant (at most 10). Reads `crm.contact-events.v1`, commits offsets at the low watermark, and pauses partitions under back-pressure. Runs the rebalance protocol: cooperative hand-off, `partition_lease` epoch fence, and reconciling `IN_FLIGHT` to a final outcome. |
+| **Kafka consumer group** `contact-adapter.<tenantId>` | One per tenant (at most 10). Reads **all 48 partitions** of the shared `crm.contact-events.v1`, processes only its own tenant's events and marks other tenants' events done without processing them, so one tenant can pause under back-pressure without blocking the others. Trade-off: every group reads the whole topic (up to 10× Kafka read traffic). Commits offsets at the low watermark, and pauses partitions under back-pressure. Runs the rebalance protocol: cooperative hand-off, `partition_lease` epoch fence, and reconciling `IN_FLIGHT` to a final outcome. |
 | **Customer lane scheduler** | Splits each partition into per-customer lanes, with one in-flight event per customer and parallelism across customers. This is what keeps per-customer order without blocking unrelated customers. |
 | **Schema validator** | Parses and validates the CloudEvents envelope (the canonical `id`) and `data` against the AWS Glue Schema Registry. |
 | **Dedup / delivery-ledger lookup** | Looks up the CloudEvents `id` in `delivery_ledger`. An event that is already terminal or parked is marked done, with no new provider call. |

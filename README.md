@@ -2,6 +2,23 @@
 
 This repo designs the integration service that consumes CRM customer-contact events from Kafka (Amazon MSK). It validates and transforms each event, calls the external messaging provider within its 100 requests/s per-tenant limit, and records a reliable delivery result. Events stay in order **per customer**. A poison event parks only its own customer, so unrelated customers keep flowing. Provider throttling and outages are absorbed as a bounded, monitored Kafka backlog. Neither the database nor the broker becomes an uncontrolled queue.
 
+## Summary
+
+**Problem.** CRM contact events arrive on Kafka at least once (1,000/s peak, 3,000/s bursts for 2 min). They must reach a provider that allows 100 requests/s per tenant, returns 429 and 5xx, and can be down for 30 min, in order per customer, without one customer blocking the others.
+
+**Approach.**
+- **Ordering:** `crm.contact-events.v1` is keyed by customerId (48 partitions). Each partition is split into per-customer lanes with one event in flight, and offsets are committed at the low watermark.
+- **Tenant isolation:** one consumer group per provider tenant reads all 48 partitions, processes only its own tenant's events, and pauses independently under back-pressure (trade-off: up to 10× Kafka reads).
+- **Throttling:** a 90 rps Redis token bucket per tenant, AIMD on 429, full-jitter back-off, and a circuit breaker that freezes the retry budget during an outage.
+- **Reliability:** ledger dedup on the CloudEvents `id`, the provider `Idempotency-Key`, epoch-fenced state changes, and results and DLQ copies written through a transactional outbox with deterministic result ids.
+- **Poison messages:** a permanent failure parks only that customer. Its blocking event and later events are held in order in Aurora, and an operator RETRY, REPLACE or SKIP releases them through the owner's ordered drain.
+
+**C123.** E1 is `DELIVERED`. E2 fails validation, becomes `REJECTED`, and parks C123. E3 is held (`PARKED`, blocked by E2). The 20,000 other events keep flowing (about 220 s on one tenant, about 22 s across 10). After the operator's decision, E2 and then E3 are delivered and C123 is unparked.
+
+**Capacity.** The ceiling is 900 rps (10 tenants × 90). A 2-minute burst leaves a backlog of about 349,200 events (about 65 min to drain on an idle tenant). A 30-minute outage leaves up to about 2.04M events in Kafka, within 7-day retention. Aurora and the outbox are capped and alerted, so neither becomes an uncontrolled queue.
+
+**Limits stated, not hidden.** Ordering at the provider across an unclean rebalance relies on provider properties P1–P3. Sustained demand must stay below 90/s per tenant. All figures are calculations: nothing has been implemented or load-tested.
+
 ## Contents
 
 | # | Deliverable | File |

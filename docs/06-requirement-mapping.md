@@ -80,6 +80,7 @@ Every item from [brief.md](brief.md) is quoted verbatim in the first column of �
 | Deliverable: poison-message sequence | [03](03-poison-message-sequence.md) | Done, checked (Mermaid renders) |
 | Deliverable: sample input and output JSON | [04](04-event-contracts-and-json.md) | Done, checked |
 | Deliverable: explanation, at most two pages | [05 PDF](05-system-design-explanation.pdf) | Done, checked: 2 A4 pages standalone and 2 inside Final-Submission.pdf (verified by `npm run check`) |
+| One-page summary | [README](../README.md#summary), page 2 of Final-Submission.pdf | Done, checked (1 A4 page) |
 | Combined submission document | [submission/Final-Submission.pdf](../submission/Final-Submission.pdf) | Done, built by `npm run check` |
 | Six given constraints | §6.3 | Done (design) |
 | Scope boundaries and stated assumptions | §6.4, [05 Assumptions](05-system-design-explanation.md#assumptions) | Done (design) |
