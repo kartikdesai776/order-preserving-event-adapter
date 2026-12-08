@@ -27,7 +27,7 @@ sequenceDiagram
   L1->>L1: Schema validator / transformer: TEMPLATE_PARAM_MISSING (deterministic, permanent: no retry loop)
   L1->>PM: park C123 with E2 as the blocking event
   PM->>DB: ONE TRANSACTION fenced by lease epoch 7
-  Note right of DB: ledger E2 REJECTED (transitionSeq 2)<br/>INSERT parked_customer (C123, blocking E2)<br/>INSERT parked_event (E2)<br/>outbox: REJECTED result, terminal=false, parked<br/>outbox: DLQ audit copy with error headers
+  Note right of DB: INSERT ledger E2 REJECTED (transitionSeq 2)<br/>INSERT parked_customer (C123, blocking E2)<br/>INSERT parked_event (E2)<br/>outbox: REJECTED result, terminal=false, parked<br/>outbox: DLQ audit copy with error headers
   DB-->>PM: COMMIT
   PM-->>L1: offset 2002 done, low watermark advances
   IN->>L1: E2 redelivered (at-least-once delivery)
@@ -36,7 +36,7 @@ sequenceDiagram
 
   IN->>L1: E3 (C123, offset 2003)
   L1->>PM: C123 is parked, so hold E3 (E3 must not overtake E2)
-  PM->>DB: ONE TRANSACTION: INSERT parked_event (E3) + outbox PARKED result (terminal=false, blockedByEventId E2, reason HELD_BEHIND_BLOCKER)
+  PM->>DB: ONE TRANSACTION: INSERT ledger E3 PARKED (transitionSeq 2) + INSERT parked_event (E3) + outbox PARKED result (terminal=false, blockedByEventId E2, reason HELD_BEHIND_BLOCKER)
   PM-->>L1: offset 2003 done, low watermark advances
 
   par Unrelated customers are never blocked by C123

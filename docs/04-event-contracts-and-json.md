@@ -198,6 +198,7 @@ Topic: `contact.delivery-results.v1`. Kafka key: `customerId`, so results for a 
 | `data.attempts` | int | Number of provider attempts counted (429s excluded) |
 | `data.firstAttemptAt`, `data.completedAt` | RFC 3339 or null | Timing |
 | `data.source` | object | `{ topic, partition, offset }` of the input event |
+| `data.replayId` | UUID | Present **only** on a result written by an approved REDELIVER (omitted otherwise), so a redelivery is never mistaken for the original delivery |
 | `data.adapterVersion` | string | Adapter build |
 
 ## 4.4 Sample delivery results
@@ -413,8 +414,8 @@ Topic: `contact.delivery-results.v1`. Kafka key: `customerId`, so results for a 
     "correlationId": "0193f1a0-0001-7000-8000-0000000c0002",
     "status": "DELIVERED",
     "terminal": true,
-    "parked": false,
-    "park": null,
+    "parked": true,
+    "park": { "blockingEventId": "0193f1a0-0001-7000-8000-000000000e02", "parkedAt": "2026-12-08T10:15:02.040Z", "heldCount": 1, "state": "DRAINING" },
     "blockedByEventId": null,
     "reason": null,
     "templateVersion": "appt_reminder@8",
@@ -428,7 +429,7 @@ Topic: `contact.delivery-results.v1`. Kafka key: `customerId`, so results for a 
 }
 ```
 
-E3 then follows with `DELIVERED` at `transitionSeq` 4, and C123 is unparked.
+C123 is still parked (`DRAINING`, E3 still held) when this result is written. E3 then follows with `DELIVERED` at `transitionSeq` 4, and C123 is unparked in that same transaction.
 
 ## 4.5 Status and error semantics
 
@@ -436,15 +437,17 @@ E3 then follows with `DELIVERED` at `transitionSeq` 4, and C123 is unparked.
 
 | Status | Terminal? | Meaning | Can be followed by |
 |---|---|---|---|
-| `DELIVERED` | Yes | The provider accepted the request (2xx, A6) | nothing |
+| `DELIVERED` | Yes | The provider accepted the request (2xx, A6) | nothing, except a further `DELIVERED` carrying `data.replayId` from an approved REDELIVER |
 | `SUPPRESSED_NO_CONSENT` | Yes | Consent was not GRANTED, so the provider wasn't called | nothing |
 | `SKIPPED` | Yes | An operator skipped the event, with an approver | nothing |
-| `REJECTED` | No | Permanent failure; the customer is parked and **awaiting correction** | `DELIVERED`, `SUPPRESSED_NO_CONSENT`, `SKIPPED`, or `REJECTED` again (a RETRY can fail again, with a new transitionSeq) |
-| `PARKED` | No | Either the **blocking** event after retries were exhausted (`RETRY_EXHAUSTED`), or **held** behind `blockedByEventId` (`HELD_BEHIND_BLOCKER`), or spilled or replayed | `DELIVERED`, `SUPPRESSED_NO_CONSENT`, `REJECTED`, `SKIPPED` |
+| `REJECTED` | No | Permanent failure (known-final: the provider did not accept it); the customer is parked and **awaiting correction** | `DELIVERED`, `SUPPRESSED_NO_CONSENT`, `SKIPPED`, or `REJECTED` again (a RETRY can fail again, with a new transitionSeq) |
+| `PARKED` | No | Either the **blocking** event after retries were exhausted (`RETRY_EXHAUSTED`), or **held** behind `blockedByEventId` (`HELD_BEHIND_BLOCKER`), or spilled behind an in-lane retry (`RETRY_IN_PROGRESS`), or held for a replay (`REPLAY_IN_PROGRESS`) | `DELIVERED`, `SUPPRESSED_NO_CONSENT`, `REJECTED`, `SKIPPED` |
 
 Every event ends in exactly one terminal status. Internal ledger states that are never published: `RECEIVED`, `IN_FLIGHT`.
 
-**Error and reason codes (14 codes):**
+**REDELIVER never changes an event's terminal status.** The ledger row stays `DELIVERED`; the redelivery's in-flight state is tracked on its `parked_event` row. A successful redelivery increments the ledger `version` and writes one more `DELIVERED` result with `data.replayId`. A failed one writes no result: it is recorded in `operator_audit` and the replay report, and the drain continues.
+
+**Error and reason codes (16 codes):**
 
 | Code | Category | Retryable? | Action |
 |---|---|---|---|
@@ -456,11 +459,13 @@ Every event ends in exactly one terminal status. Internal ledger states that are
 | `PAYLOAD_TOO_LARGE` | VALIDATION | no | `REJECTED`, park |
 | `CONSENT_NOT_GRANTED` | CONSENT | no | `SUPPRESSED_NO_CONSENT`, **not** parked |
 | `PROVIDER_REJECTED_4XX` | PROVIDER_PERMANENT | no | Provider 400/404/422, a business-conflict 409, or an **unrecognised** 409: `REJECTED`, park |
-| `RETRY_EXHAUSTED` | RETRY_EXHAUSTED | yes (auto) | `PARKED` after 8 attempts or 10 min (429 and open-circuit time excluded). Auto-retried every 5 min with the **same** `Idempotency-Key` (the outcome is unknown), **for at most 24 h**, which is the provider key-retention window (A3). After that it becomes operator-only, because a resend after the key has expired could duplicate. |
+| `RETRY_EXHAUSTED` | RETRY_EXHAUSTED | yes (auto) | `PARKED` after 8 attempts or 10 min (429 and open-circuit time excluded). Auto-retried every 5 min with the **same** `Idempotency-Key` (the outcome is unknown) until **`firstAttemptAt + 24 h`**: the provider's key retention (P1) runs from the first send, not from parking. After that it becomes operator-only, because a resend after the key has expired could duplicate (see RETRY below). |
 | `IDEMPOTENCY_CONFLICT` | PROVIDER_PERMANENT | no | Provider `409 IDEMPOTENCY_KEY_REUSED` (same key, different payload): `REJECTED`, park, **page**. This is an adapter defect, because changed payloads always use `eventId:releaseId`. |
 | `HELD_BEHIND_BLOCKER` | ORDERING | yes (on release) | `PARKED`: a valid event held behind `blockedByEventId`. **Not** counted in `validation_failures_total`. |
 | `SEQUENCE_REGRESSION` | SEQUENCE | after a fix | Unknown event with `customersequence ≤ last_accepted_seq`: `REJECTED`, park |
-| `DUPLICATE_CONFLICT` | VALIDATION | no | Same `eventId` with a different payload hash: `REJECTED` (the original stands), page |
+| `DUPLICATE_CONFLICT` | INTEGRITY | no | Same `eventId` with a different payload hash. **No ledger change and no result** (the original's status stands, so consumers can't see it overwritten); the customer is **not** parked. DLQ copy of the conflicting record, page, offset done. Not counted in `validation_failures_total`. |
+| `RETRY_IN_PROGRESS` | ORDERING | yes (auto) | `PARKED`: a hot customer exceeded 100 buffered events behind an in-lane retry and was spilled to the parked store, so it can't fill the partition buffer. Released automatically when the retry finishes. |
+| `REPLAY_IN_PROGRESS` | OPERATOR | yes (on completion) | `PARKED`: the customer is parked by its owner for an approved REDELIVER; live events are held until the replay drain finishes. |
 | `SKIPPED_BY_OPERATOR` | OPERATOR | n/a | `SKIPPED` (terminal), audited, with an approver |
 
 ## 4.6 Versioning rules
@@ -537,16 +542,20 @@ POST /v1/tenants/{tenantId}/replays {mode: results-only|redeliver, from, to, fil
 Headers: If-Match: <parked_customer.version>
 ```
 
-Errors: `403 TENANT_NOT_AUTHORISED`, `404 CUSTOMER_NOT_PARKED`, `409 RELEASE_IN_PROGRESS`, `412 VERSION_MISMATCH`, `422 CORRECTED_PAYLOAD_INVALID`, `403 APPROVAL_REQUIRED`.
+Errors: `403 TENANT_NOT_AUTHORISED`, `404 CUSTOMER_NOT_PARKED`, `409 RELEASE_IN_PROGRESS`, `409 OUTCOME_UNKNOWN`, `409 KEY_WINDOW_EXPIRED`, `412 VERSION_MISMATCH`, `422 CORRECTED_PAYLOAD_INVALID`, `403 APPROVAL_REQUIRED`.
+
+**Unknown outcomes.** A `RETRY_EXHAUSTED` blocker may already have been accepted by the provider. While `now < firstAttemptAt + 24 h`, REPLACE and SKIP return `409 OUTCOME_UNKNOWN`: the operator must RETRY first, which returns the original outcome (P1). After that window, RETRY, REPLACE and SKIP return `409 KEY_WINDOW_EXPIRED` unless the request carries `acknowledgeUnknownOutcome: true` with an approver; the stated risk (a possible duplicate, or SKIPPED for a message that was in fact sent) is written to `operator_audit`.
+
+**Replay requests.** `POST .../replays` only writes `replay_request` rows. The replay job never parks a customer or calls the provider. Each partition owner polls `replay_request` and `parked_customer` for its partitions every 1 s and does the epoch-fenced park (`REPLAY_IN_PROGRESS`), the inserts into `parked_event` and the drain itself, so live and replayed events can't interleave.
 
 **Replay and release semantics** (the operations are distinct, and none can reorder a customer or duplicate silently):
 
 | Operation | Applies to | Provider call / Idempotency-Key | Duplicate risk | Ordering |
 |---|---|---|---|---|
-| **RETRY** | the blocking event of a parked customer, original payload | `eventId` if the outcome is unknown (`RETRY_EXHAUSTED`); `eventId:releaseId` if it was known-final (validation or 4xx) | none: an unknown outcome is deduped by the provider (P1); a known-final one was never accepted | owner-only drain, first in the held queue |
-| **REPLACE** | the blocking event, with a corrected payload (approver; the original is kept in `operator_audit`) | `eventId:releaseId`; the eventId identity is kept | none: the original was never accepted | takes the original's position |
-| **SKIP** | the blocking event (approver) | **no call**; becomes `SKIPPED` (terminal) | none | the drain continues with the next held event |
-| **REDELIVER** | an event that already **completed** (approver plus a mandatory dry run) | `eventId:replayId` | **an intentional, approved, audited duplicate.** The provider sends it again. | the customer is parked for the replay, and events are re-sent in their original relative order with nothing interleaved. It doesn't claim to restore historical order relative to later events already delivered. |
+| **RETRY** | the blocking event of a parked customer, original payload | `eventId` if the outcome is unknown (`RETRY_EXHAUSTED`) and `now < firstAttemptAt + 24 h`; `eventId:releaseId` if it was known-final (validation or 4xx), or after the window with `acknowledgeUnknownOutcome` | none within the window (deduped by P1) or when known-final (never accepted). After the window: a **possible duplicate**, approved and audited, never silent. | owner-only drain, first in the held queue |
+| **REPLACE** | the blocking event, with a corrected payload (approver; the original is kept in `operator_audit`) | `eventId:releaseId`; the eventId identity is kept | none: allowed only when the original is known-final (never accepted); otherwise `409 OUTCOME_UNKNOWN`, or after the window an acknowledged, audited possible duplicate | takes the original's position |
+| **SKIP** | the blocking event (approver) | **no call**; becomes `SKIPPED` (terminal) | none when known-final; with an unknown outcome, `409 OUTCOME_UNKNOWN` until the window ends, then only with `acknowledgeUnknownOutcome` (audited) | the drain continues with the next held event |
+| **REDELIVER** | an event that already **completed** (approver plus a mandatory dry run) | `eventId:replayId` | **an intentional, approved, audited duplicate.** The provider sends it again; the ledger stays `DELIVERED` and the new result carries `data.replayId`. | the customer is parked for the replay, and events are re-sent in their original relative order with nothing interleaved. It doesn't claim to restore historical order relative to later events already delivered. |
 | **results-only** | any event | **no call**; re-emits the current result with the same `id` | none | n/a |
 
 ## 4.10 Data models (Aurora PostgreSQL, pseudo-DDL)
@@ -585,6 +594,11 @@ outbox (
   result_id uuid NULL, created_at timestamptz, published_at timestamptz NULL,
   INDEX (tenant_id, kafka_partition, outbox_id) WHERE published_at IS NULL )   -- published rows batch-deleted within 15 min
 
+replay_request (                                                   -- written by the replay job, consumed only by the partition owner
+  replay_id uuid, tenant_id text, customer_id text, kafka_partition int, event_ids uuid[],
+  state text CHECK (state IN ('REQUESTED','PARKED','DRAINING','DONE')), requested_by text, approver text,
+  created_at timestamptz, PK (replay_id, tenant_id, customer_id) )
+
 operator_audit (                                                   -- append-only: INSERT grant only
   audit_id bigserial PK, at timestamptz, actor text, approver text NULL, action text,
   tenant_id text, customer_id text, event_id uuid NULL, replay_id uuid NULL,
@@ -612,11 +626,20 @@ BEGIN;
   INSERT INTO outbox(topic, message_key, payload, result_id, ...) VALUES ('contact.delivery-results.v1', :customerId, :result, uuid_v5(:ns, :eid||':'||(:v+1)), ...);
 COMMIT;     -- 0 rows updated means fenced or stale, so roll back and drop local state for the partition
 
--- park on a permanent failure (E2)
+-- park on a permanent failure (E2): RECEIVED (v1) and REJECTED (v2) in one transaction
 BEGIN;
-  UPDATE delivery_ledger SET status='REJECTED', version=version+1, last_error_code=:code WHERE ... AND lease_ok(...);
+  INSERT INTO delivery_ledger(event_id, ..., status, version) SELECT :eid, ..., 'REJECTED', 2 WHERE lease_ok(...);   -- v1 RECEIVED is implicit
+  -- (an event already at RECEIVED from an earlier attempt is UPDATEd: status='REJECTED', version=version+1)
   INSERT INTO parked_customer(...) VALUES (:tenant, :customerId, :partition, :eid, :code, 'PARKED', 1, now(), 1);
   INSERT INTO parked_event(...)    VALUES (:eid, ..., :offset, kms_encrypt(:payload), 'BLOCKING', now());
   INSERT INTO outbox ... REJECTED result;  INSERT INTO outbox ... DLQ copy;
+COMMIT;
+
+-- hold a later event of a parked customer (E3)
+BEGIN;
+  INSERT INTO delivery_ledger(event_id, ..., status, version) SELECT :eid, ..., 'PARKED', 2 WHERE lease_ok(...);    -- RECEIVED (v1) to PARKED (v2); needed for dedup and the drain
+  INSERT INTO parked_event(...) VALUES (:eid, ..., :offset, kms_encrypt(:payload), 'HELD', now());
+  UPDATE parked_customer SET held_count = held_count + 1 WHERE ...;
+  INSERT INTO outbox ... PARKED result (blockedByEventId = blocking event);
 COMMIT;
 ```

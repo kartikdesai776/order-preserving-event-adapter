@@ -19,34 +19,31 @@
 
 | Concern | Decision |
 |---|---|
-| Rate limit and tenants | The provider allows 100 requests/s per tenant; we use **90 rps** (burst 10) from a shared Redis token bucket, one token per HTTP attempt, AIMD on 429. One consumer group per tenant (`contact-adapter.<tenantId>`, at most 10), so a throttled tenant pauses only itself. Pods scale on lag. |
-| Peak vs sustained | 1,000/s is a **temporary peak**. The aggregate ceiling is 10 × 90 = **900 rps**. **Sustained** aggregate demand must stay < 900/s, and each tenant < 90/s; otherwise a higher quota is needed. Lag alerts expose this. |
+| Rate limit and tenants | The provider allows 100 requests/s per tenant; we use **90 rps** (burst 10) from a shared Redis token bucket, one token per HTTP attempt, AIMD on 429. One consumer group per tenant (`contact-adapter.<tenantId>`, at most 10), so a throttled tenant pauses only itself. |
+| Peak vs sustained | 1,000/s is a **temporary peak**. The aggregate ceiling is 10 × 90 = **900 rps**. **Sustained** aggregate demand must stay < 900/s, and each tenant < 90/s; else a higher quota is needed (lag alerts). |
 | Burst (3,000/s for 2 min) | About 360k events of Kafka lag, draining at **backlog / (90 − tenant inflow)**; about 67 min if one tenant is otherwise idle. |
-| Outage (30 min) | The circuit opens and partitions pause; nothing is parked, dead-lettered or written to the outbox. Worst case at the 1,000/s peak: about **1.8M** events (about 2 GB) wait in Kafka; an overlapping 3,000/s burst adds 240k, about **2.04M** (about 2.1 GB), far inside 7-day retention. Afterwards it drains at **backlog / (900 − aggregate inflow)**, per tenant **backlog / (90 − tenant inflow)**: e.g. about 85 min at 500/s inflow. |
+| Outage (30 min) | Circuit opens, partitions pause; nothing is parked, dead-lettered or written to the outbox. Worst case in Kafka: **1.8M** events (~2 GB) at the 1,000/s peak, **2.04M** (~2.1 GB) with an overlapping burst; 7-day retention. Drains at **backlog / (900 − aggregate inflow)** (per tenant: 90 − tenant inflow), e.g. ~85 min at 500/s. |
 | 20,000 others | Reading them takes under 1 s. Delivery takes about 220 s if all are on C123's tenant, or about 22 s if spread over 10 tenants. C123 adds nothing to either. |
 
-**Back-pressure without an uncontrolled queue.** Memory is capped at 5,000 records per partition; a full partition is paused and its backlog stays in Kafka, bounded and alerted. Aurora holds only *individually stuck* customers: 10,000 events per customer (soft cap: page, never drop) and 500k per tenant (hard cap: that tenant pauses). The **outbox** is capped at **250,000** unpublished rows per tenant. A rejected event writes 2 rows (result + DLQ copy) and needs no token, so a mass validation failure can add about 2,000 rows/s; consumption therefore pauses at 80%, which bounds it; rows are never discarded, and published rows are deleted within 15 min ([04 §4.10](04-event-contracts-and-json.md#410-data-models-aurora-postgresql-pseudo-ddl)).
+**Back-pressure without an uncontrolled queue.** Memory is capped at 5,000 records per partition, and a customer with more than 100 buffered events behind a retry is spilled to the parked store; a full partition is paused and its backlog stays in Kafka, bounded and alerted. Aurora holds only *individually stuck* customers: 10,000 events per customer (soft cap: page, never drop) and 500k per tenant (hard cap: that tenant pauses). The **outbox** is capped at **250,000** unpublished rows per tenant; a rejected event writes 2 rows and needs no token (~2,000 rows/s in a mass validation failure), so consumption pauses at 80%. Rows are never discarded; published rows are deleted within 15 min ([04 §4.10](04-event-contracts-and-json.md#410-data-models-aurora-postgresql-pseudo-ddl)).
 
 ## Recovery
 
 | Failure | Handling |
 |---|---|
-| Broker redelivery | Dedup by the canonical CloudEvents `id` in `delivery_ledger`: a terminal or parked event is done and not re-sent. Same id with a different payload is `DUPLICATE_CONFLICT` (page). |
-| Timeout, 5xx | In-lane back-off 1 s up to 60 s, full jitter, 8 attempts or 10 min; then park (`RETRY_EXHAUSTED`), auto-retried every 5 min for ≤ 24 h. |
+| Broker redelivery | Dedup by the canonical CloudEvents `id` in `delivery_ledger`: a terminal or parked event is done and not re-sent. Same id with a different payload is `DUPLICATE_CONFLICT`: page and DLQ copy, no ledger change, no result. |
+| Timeout, 5xx | In-lane back-off 1 s up to 60 s, full jitter, 8 attempts or 10 min; then park (`RETRY_EXHAUSTED`), auto-retried every 5 min until 24 h after the first send (P1). |
 | 429 / 409 | 429: honour `Retry-After`, AIMD, not an attempt. 409 is classified by provider code: in progress → re-poll, not an attempt; key reused with a different payload → `IDEMPOTENCY_CONFLICT`, page; a business conflict or unknown → permanent, park. |
 | Outage | The circuit opens at > 50% failures of ≥ 20 calls in 30 s, with a probe every 30 s. The retry budget is **frozen** while it's open. |
 | Crash | `IN_FLIGHT` is reconciled with the same key. The ledger, result and DLQ rows commit in one **outbox** transaction, so a re-publish keeps `id = UUIDv5(eventId:transitionSeq)`. |
 | Permanent failure | `REJECTED` (non-terminal), park the customer, DLQ audit copy (never consumed into the provider). |
 
-**C123.** E1 is `DELIVERED`. E2 fails `TEMPLATE_PARAM_MISSING` and is never retried. In one epoch-fenced transaction E2 becomes `REJECTED`, C123 is parked, and the result and DLQ rows go into the outbox. E3 is held (`PARKED`, `blockedByEventId` = E2), and redeliveries of E2 are dedup hits. Other customers' lanes keep flowing. Alerts fire at 15 min (oldest parked), 1 h and 4 h (customer blocked). The operator decides; then the owner drains E2 and E3 in order and unparks C123.
+**C123.** E1 is `DELIVERED`. E2 fails `TEMPLATE_PARAM_MISSING` and is never retried. One epoch-fenced transaction makes E2 `REJECTED`, parks C123 and writes the result and DLQ rows to the outbox. E3 is held (`PARKED`, blocked by E2); E2 redeliveries are dedup hits; other lanes keep flowing. Alerts at 15 min, 1 h and 4 h. After the operator decides, the owner drains E2 then E3 and unparks C123.
 
-**Replay and release** (tenant-scoped, audited, single and **bulk**):
-- **RETRY** re-sends the original: `eventId` if the outcome is unknown, `eventId:releaseId` if it was known-final.
-- **REPLACE** sends a corrected payload in E2's position (approver; key `eventId:releaseId`).
-- **SKIP** marks E2 `SKIPPED` (terminal; approver; no call).
-- **REDELIVER** deliberately re-sends a completed event (approver plus a dry run; key `eventId:replayId`): an approved duplicate, never a silent one.
-
-All four run through the owner's ordered drain, so live events never interleave. Replay is capped at 20% of tokens.
+**Replay and release** (tenant-scoped, audited, single and **bulk**; all through the owner's ordered drain, ≤ 20% of tokens):
+- **RETRY** re-sends the original: `eventId` if the outcome is unknown (within 24 h of the first send), `eventId:releaseId` if it was known-final.
+- **REPLACE** sends a corrected payload in E2's position; **SKIP** marks it `SKIPPED` (both need an approver). With an unknown outcome both return `409 OUTCOME_UNKNOWN` (RETRY first); after 24 h any resend or skip needs an acknowledged, audited risk.
+- **REDELIVER** re-sends a completed event (approver, dry run, key `eventId:replayId`). The ledger stays `DELIVERED`; a new `DELIVERED` result carries `replayId`. The replay job only writes `replay_request` rows; the owner parks and drains.
 
 ## Security
 
