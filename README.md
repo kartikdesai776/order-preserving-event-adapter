@@ -1,4 +1,4 @@
-# Contact Event Adapter: System Design Question 2 Submission
+# Order-Preserving Event Adapter: System Design Question 2 Submission
 
 This repo designs the integration service that consumes CRM customer-contact events from Kafka (Amazon MSK). It validates and transforms each event, calls the external messaging provider within its 100 requests/s per-tenant limit, and records a reliable delivery result. Events stay in order **per customer**. A poison event parks only its own customer, so unrelated customers keep flowing. Provider throttling and outages are absorbed as a bounded, monitored Kafka backlog. Neither the database nor the broker becomes an uncontrolled queue.
 

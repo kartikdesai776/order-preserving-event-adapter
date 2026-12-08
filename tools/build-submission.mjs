@@ -48,8 +48,8 @@ const summaryMd = readme.slice(readme.indexOf('## Summary'), readme.indexOf('## 
 const summary = `<section class="text summary">${marked.parse(summaryMd)}</section>`;
 const keyDecisions = readme.slice(readme.indexOf('## Key decisions'), readme.indexOf('## How to verify'));
 const cover = `<section class="text cover">
-  <h1>Contact Event Adapter</h1>
-  <p class="sub">System Design Question 2: Order-Preserving Event Adapter. Candidate submission.</p>
+  <h1>Order-Preserving Event Adapter</h1>
+  <p class="sub">System Design Question 2. Candidate submission. The service designed here is called the Contact Event Adapter.</p>
   <p>This is a <b>design</b> submission: diagrams, contracts, pseudocode and data models. Nothing in it has been implemented, deployed or load-tested; the capacity figures are calculations from the brief's constraints and the stated assumptions.</p>
   <p><b>How to read it:</b> the summary (page 2) and the two-page explanation (section 5) are the core answer. Sections 1–4 and 6 are the supporting detail.</p>
   <h2>Contents</h2>
@@ -102,7 +102,7 @@ function printPdf(htmlFile, pdfFile) {
   if (r.status !== 0 || !existsSync(pdfFile)) { console.log(`FAIL pdf render: ${r.stderr}`); process.exit(1); }
   return (readFileSync(pdfFile).toString('latin1').match(/\/Type\s*\/Page(?!s)/g) ?? []).length;
 }
-const page = (b) => `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Contact Event Adapter: Final Submission</title><style>${css}${explanationCss}</style></head><body>${b}</body></html>`;
+const page = (b) => `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Order-Preserving Event Adapter: Final Submission</title><style>${css}${explanationCss}</style></head><body>${b}</body></html>`;
 
 const htmlPath = join(BUILD, 'final-submission.html');
 writeFileSync(htmlPath, page(cover + summary + SECTIONS.map(section).join('\n')));
