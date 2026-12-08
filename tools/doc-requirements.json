@@ -107,7 +107,15 @@
       "parked:retry",
       "HELD_BEHIND_BLOCKER",
       "tenant-scoped",
-      "13 codes"
+      "IDEMPOTENCY_IN_PROGRESS",
+      "IDEMPOTENCY_CONFLICT",
+      "14 codes",
+      "REDELIVER",
+      "C456",
+      "\"park\"",
+      "canonical",
+      "Outbox capacity",
+      "dispatchSeq"
     ]
   },
   "docs/05-system-design-explanation.md": {
@@ -136,8 +144,19 @@
       "residual",
       "900 rps",
       "eventId:releaseId",
-      "24 h after publish",
-      "bulk"
+      "bulk",
+      "15 min",
+      "P1",
+      "P2",
+      "P3",
+      "IDEMPOTENCY_IN_PROGRESS",
+      "REDELIVER",
+      "temporary peak",
+      "250,000",
+      "20,000",
+      "DELIVERED",
+      "PARKED",
+      "SKIPPED"
     ]
   },
   "docs/06-requirement-mapping.md": {

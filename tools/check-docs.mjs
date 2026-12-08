@@ -20,7 +20,20 @@ function blocks(text, lang) {
 }
 
 const TERMINAL = { DELIVERED: true, SUPPRESSED_NO_CONSENT: true, SKIPPED: true, REJECTED: false, PARKED: false };
-const RESULT_FIELDS = ['resultId', 'eventId', 'transitionSeq', 'terminal'];
+const RESULT_FIELDS = ['eventId', 'transitionSeq', 'terminal'];
+
+// Canonical identity: a CloudEvent's id is its identifier and is never repeated inside data.
+function identityProblems(obj, out = []) {
+  if (obj && typeof obj === 'object') {
+    if (obj.specversion && obj.data && typeof obj.data === 'object') {
+      if (!obj.id) out.push('CloudEvent without id');
+      if ('status' in obj.data && 'resultId' in obj.data) out.push('result repeats its id as data.resultId');
+      if (!('status' in obj.data) && 'eventId' in obj.data) out.push('input repeats its id as data.eventId');
+    }
+    for (const v of Object.values(obj)) identityProblems(v, out);
+  }
+  return out;
+}
 
 function results(obj, out = []) {
   if (obj && typeof obj === 'object') {
@@ -41,6 +54,7 @@ function checkFile(file, req) {
     let parsed;
     try { parsed = JSON.parse(b); } catch (e) { return fail(file, `json block ${i + 1} invalid: ${e.message}`); }
     if (req.jsonStatusEnum) {
+      for (const p of identityProblems(parsed)) fail(file, `json block ${i + 1}: ${p}`);
       for (const r of results(parsed)) {
         if (!STATUS_ENUM.includes(r.status)) fail(file, `json block ${i + 1} has status "${r.status}" outside the enum`);
         for (const k of RESULT_FIELDS) if (!(k in r)) fail(file, `json block ${i + 1} result missing "${k}"`);
