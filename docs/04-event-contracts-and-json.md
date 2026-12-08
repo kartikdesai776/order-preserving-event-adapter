@@ -1,6 +1,6 @@
 # 4. Contracts: Input Envelope, Delivery-Result Event, Sample JSON, Data Models
 
-All IDs are UUIDs and all timestamps are RFC 3339 UTC. The sample values are illustrative but internally consistent: each result's `eventId`, `customerId` and `correlationId` match its input.
+All IDs are UUIDs and all timestamps are RFC 3339 UTC. **Identity rule:** a CloudEvent's `id` is its canonical identifier and is never duplicated inside `data`. Inputs are referred to by their `id` (the eventId); results by their `id` (the resultId), and they reference the input through `data.eventId`. The sample values are illustrative but internally consistent: each result's `eventId`, `customerId` and `correlationId` match its input.
 
 ## 4.1 Input event envelope: `com.crm.contact.requested` v1
 
@@ -9,10 +9,10 @@ The format is CloudEvents 1.0 in structured JSON mode. Topic: `crm.contact-event
 | Field | Type | Req. | Meaning / rule | Set by |
 |---|---|---|---|---|
 | `specversion` | string | yes | `"1.0"` | CRM |
-| `id` | UUID | yes | **eventId**, unique per business event and stable across producer retries. The dedup key. | CRM |
+| `id` | UUID | yes | **The canonical eventId.** Unique per business event, stable across producer retries, and the dedup key. It is **not repeated inside `data`**: there is exactly one event identifier. | CRM |
 | `source` | URI | yes | Producing system, e.g. `crm://contact-service`. Checked against an allowlist. | CRM |
 | `type` | string | yes | `com.crm.contact.requested`. The major version is in the topic name and the schema. | CRM |
-| `subject` | string | yes | customerId (must equal `data.customerId`) | CRM |
+| `subject` | string | yes | customerId (must equal `data.customerId`, otherwise `SCHEMA_INVALID`) | CRM |
 | `time` | RFC 3339 | yes | Business event time | CRM |
 | `datacontenttype` | string | yes | `application/json` | CRM |
 | `dataschema` | URI | yes | Registry URI with minor version, e.g. `.../contact-requested/versions/1.2` | CRM |
@@ -21,7 +21,6 @@ The format is CloudEvents 1.0 in structured JSON mode. Topic: `crm.contact-event
 | `traceparent` | W3C | yes | Distributed trace context | CRM |
 | `customersequence` | int64 | preferred | Monotonic per customer. Used for regression and gap detection (A1). | CRM |
 | `templateversion` | string | no | Pins the template version; otherwise the active version is resolved (A8) | CRM |
-| `data.eventId` | UUID | yes | Must equal `id` | CRM |
 | `data.customerId` | string | yes | Customer identifier; the ordering key | CRM |
 | `data.templateId` | string | yes | Provider template identifier | CRM |
 | `data.parameters` | map<string,string> | yes | Template placeholders. May contain PII, so never logged. | CRM |
@@ -33,9 +32,8 @@ JSON Schema excerpt (`data`), registered in Glue Schema Registry with **BACKWARD
 
 ```
 { "type": "object", "additionalProperties": false,
-  "required": ["eventId","customerId","templateId","parameters","channel","consent"],
+  "required": ["customerId","templateId","parameters","channel","consent"],
   "properties": {
-    "eventId":    { "type": "string", "format": "uuid" },
     "customerId": { "type": "string", "minLength": 1, "maxLength": 64 },
     "templateId": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,64}$" },
     "parameters": { "type": "object", "additionalProperties": { "type": "string", "maxLength": 1024 }, "maxProperties": 50 },
@@ -66,7 +64,6 @@ The maximum message size is 64 KB (`PAYLOAD_TOO_LARGE` above that).
   "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
   "customersequence": 41,
   "data": {
-    "eventId": "0193f1a0-0001-7000-8000-000000000e01",
     "customerId": "C123",
     "templateId": "appt_reminder",
     "parameters": { "firstName": "Asha", "appointmentDate": "2026-12-12", "clinic": "Leeds Central" },
@@ -93,7 +90,6 @@ The maximum message size is 64 KB (`PAYLOAD_TOO_LARGE` above that).
   "traceparent": "00-7a1c2e9f0b3d4c5e8f6a7b8c9d0e1f20-1a2b3c4d5e6f7081-01",
   "customersequence": 42,
   "data": {
-    "eventId": "0193f1a0-0001-7000-8000-000000000e02",
     "customerId": "C123",
     "templateId": "appt_reminder",
     "parameters": { "firstName": "Asha", "clinic": "Leeds Central" },
@@ -120,7 +116,6 @@ The maximum message size is 64 KB (`PAYLOAD_TOO_LARGE` above that).
   "traceparent": "00-2c3d4e5f60718293a4b5c6d7e8f90a1b-2b3c4d5e6f708192-01",
   "customersequence": 43,
   "data": {
-    "eventId": "0193f1a0-0001-7000-8000-000000000e03",
     "customerId": "C123",
     "templateId": "appt_confirmation",
     "parameters": { "firstName": "Asha", "appointmentDate": "2026-12-12" },
@@ -147,12 +142,37 @@ The maximum message size is 64 KB (`PAYLOAD_TOO_LARGE` above that).
   "traceparent": "00-3d4e5f60718293a4b5c6d7e8f90a1b2c-3c4d5e6f70819203-01",
   "customersequence": 7,
   "data": {
-    "eventId": "0193f1a0-0001-7000-8000-000000000e04",
     "customerId": "C987",
     "templateId": "promo_winter",
     "parameters": { "firstName": "Ravi" },
     "channel": "EMAIL",
     "consent": { "status": "WITHDRAWN", "capturedAt": "2026-12-01T18:30:00Z" }
+  }
+}
+```
+
+**E5, C456:** an unrelated customer, possibly in the **same partition 17** as C123. It is consumed after E3 and delivered while C123 is parked, which shows independent processing.
+
+```json
+{
+  "specversion": "1.0",
+  "id": "0193f1a0-0001-7000-8000-000000000e05",
+  "source": "crm://contact-service",
+  "type": "com.crm.contact.requested",
+  "subject": "C456",
+  "time": "2026-12-08T10:15:05.500Z",
+  "datacontenttype": "application/json",
+  "dataschema": "glue://contact-schemas/contact-requested/versions/1.2",
+  "tenantid": "tenant-retail-uk",
+  "correlationid": "0193f1a0-0001-7000-8000-0000000c0005",
+  "traceparent": "00-5e6f708192a3b4c5d6e7f8091a2b3c4d-4d5e6f7081920314-01",
+  "customersequence": 12,
+  "data": {
+    "customerId": "C456",
+    "templateId": "appt_reminder",
+    "parameters": { "firstName": "Meera", "appointmentDate": "2026-12-14", "clinic": "York North" },
+    "channel": "SMS",
+    "consent": { "status": "GRANTED", "capturedAt": "2026-10-20T08:00:00Z" }
   }
 }
 ```
@@ -163,13 +183,14 @@ Topic: `contact.delivery-results.v1`. Kafka key: `customerId`, so results for a 
 
 | Field | Type | Meaning |
 |---|---|---|
-| `id` / `data.resultId` | UUID | `UUIDv5(namespace, eventId + ":" + transitionSeq)`. Deterministic, so a republished duplicate has the same ID. |
-| `data.eventId` | UUID | The input event |
+| `id` | UUID | **The resultId, canonical** (not repeated in `data`): `UUIDv5(namespace, eventId + ":" + transitionSeq)`. Deterministic, so a republished duplicate has the same ID. |
+| `data.eventId` | UUID | The input event's CloudEvents `id` (a reference, not a second identifier) |
 | `data.transitionSeq` | int | The ledger `version` after this transition: RECEIVED = 1, then +1 per transition, so a DELIVERED result is at least 3. Increases for each event; gaps are normal, because `RECEIVED` and `IN_FLIGHT` produce no result. **Consumers keep the highest `transitionSeq` per `eventId`.** |
 | `data.customerId`, `data.tenantId`, `data.correlationId` | string / UUID | Copied from the input |
 | `data.status` | enum | `DELIVERED`, `SUPPRESSED_NO_CONSENT`, `REJECTED`, `PARKED` or `SKIPPED` |
 | `data.terminal` | bool | Fixed by status (table 4.5) |
-| `data.parked` | bool | Whether the customer is parked as a result of this event |
+| `data.parked` | bool | Whether the customer is parked when this result is written |
+| `data.park` | object or null | When parked: `{ blockingEventId, parkedAt, heldCount, state }`. `state` is `PARKED`, `RELEASE_REQUESTED` or `DRAINING`. |
 | `data.blockedByEventId` | UUID or null | For `PARKED`, the event blocking the customer |
 | `data.reason` | object or null | `{ code, category: VALIDATION, CONSENT, PROVIDER_PERMANENT, RETRY_EXHAUSTED, SEQUENCE, ORDERING or OPERATOR, retryable, detail }`. `detail` never contains PII. |
 | `data.templateVersion` | string or null | The resolved template version (A8) |
@@ -195,7 +216,6 @@ Topic: `contact.delivery-results.v1`. Kafka key: `customerId`, so results for a 
   "dataschema": "glue://contact-schemas/delivery-result/versions/1.0",
   "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-5e6f708192a3b4c5-01",
   "data": {
-    "resultId": "5d0c7b3e-2f1a-5c4b-9e8d-7a6b5c4d3e01",
     "eventId": "0193f1a0-0001-7000-8000-000000000e01",
     "transitionSeq": 3,
     "customerId": "C123",
@@ -204,6 +224,7 @@ Topic: `contact.delivery-results.v1`. Kafka key: `customerId`, so results for a 
     "status": "DELIVERED",
     "terminal": true,
     "parked": false,
+    "park": null,
     "blockedByEventId": null,
     "reason": null,
     "templateVersion": "appt_reminder@7",
@@ -231,7 +252,6 @@ Topic: `contact.delivery-results.v1`. Kafka key: `customerId`, so results for a 
   "dataschema": "glue://contact-schemas/delivery-result/versions/1.0",
   "traceparent": "00-7a1c2e9f0b3d4c5e8f6a7b8c9d0e1f20-6f708192a3b4c5d6-01",
   "data": {
-    "resultId": "8a1e4f6b-3c2d-5e7f-a081-92b3c4d5e602",
     "eventId": "0193f1a0-0001-7000-8000-000000000e02",
     "transitionSeq": 2,
     "customerId": "C123",
@@ -240,6 +260,7 @@ Topic: `contact.delivery-results.v1`. Kafka key: `customerId`, so results for a 
     "status": "REJECTED",
     "terminal": false,
     "parked": true,
+    "park": { "blockingEventId": "0193f1a0-0001-7000-8000-000000000e02", "parkedAt": "2026-12-08T10:15:02.040Z", "heldCount": 1, "state": "PARKED" },
     "blockedByEventId": null,
     "reason": {
       "code": "TEMPLATE_PARAM_MISSING",
@@ -272,7 +293,6 @@ Topic: `contact.delivery-results.v1`. Kafka key: `customerId`, so results for a 
   "dataschema": "glue://contact-schemas/delivery-result/versions/1.0",
   "traceparent": "00-2c3d4e5f60718293a4b5c6d7e8f90a1b-708192a3b4c5d6e7-01",
   "data": {
-    "resultId": "c3d4e5f6-0718-5293-a4b5-c6d7e8f90a03",
     "eventId": "0193f1a0-0001-7000-8000-000000000e03",
     "transitionSeq": 2,
     "customerId": "C123",
@@ -281,6 +301,7 @@ Topic: `contact.delivery-results.v1`. Kafka key: `customerId`, so results for a 
     "status": "PARKED",
     "terminal": false,
     "parked": true,
+    "park": { "blockingEventId": "0193f1a0-0001-7000-8000-000000000e02", "parkedAt": "2026-12-08T10:15:02.040Z", "heldCount": 2, "state": "PARKED" },
     "blockedByEventId": "0193f1a0-0001-7000-8000-000000000e02",
     "reason": {
       "code": "HELD_BEHIND_BLOCKER",
@@ -313,7 +334,6 @@ Topic: `contact.delivery-results.v1`. Kafka key: `customerId`, so results for a 
   "dataschema": "glue://contact-schemas/delivery-result/versions/1.0",
   "traceparent": "00-3d4e5f60718293a4b5c6d7e8f90a1b2c-8192a3b4c5d6e7f8-01",
   "data": {
-    "resultId": "d4e5f607-1829-53a4-b5c6-d7e8f90a1b04",
     "eventId": "0193f1a0-0001-7000-8000-000000000e04",
     "transitionSeq": 2,
     "customerId": "C987",
@@ -322,6 +342,7 @@ Topic: `contact.delivery-results.v1`. Kafka key: `customerId`, so results for a 
     "status": "SUPPRESSED_NO_CONSENT",
     "terminal": true,
     "parked": false,
+    "park": null,
     "blockedByEventId": null,
     "reason": { "code": "CONSENT_NOT_GRANTED", "category": "CONSENT", "retryable": false, "detail": "consent WITHDRAWN for channel EMAIL" },
     "templateVersion": "promo_winter@3",
@@ -330,6 +351,42 @@ Topic: `contact.delivery-results.v1`. Kafka key: `customerId`, so results for a 
     "firstAttemptAt": null,
     "completedAt": "2026-12-08T10:15:06.010Z",
     "source": { "topic": "crm.contact-events.v1", "partition": 4, "offset": 88310 },
+    "adapterVersion": "1.4.0"
+  }
+}
+```
+
+**E5 (C456) → `DELIVERED`** (terminal), delivered while C123 is still parked: same partition, different lane.
+
+```json
+{
+  "specversion": "1.0",
+  "id": "e5f60718-293a-54b5-c6d7-e8f90a1b2c05",
+  "source": "adapter://contact-event-adapter/tenant-retail-uk",
+  "type": "com.adapter.contact.delivery-result",
+  "subject": "C456",
+  "time": "2026-12-08T10:15:05.910Z",
+  "datacontenttype": "application/json",
+  "dataschema": "glue://contact-schemas/delivery-result/versions/1.0",
+  "traceparent": "00-5e6f708192a3b4c5d6e7f8091a2b3c4d-a3b4c5d6e7f80912-01",
+  "data": {
+    "eventId": "0193f1a0-0001-7000-8000-000000000e05",
+    "transitionSeq": 3,
+    "customerId": "C456",
+    "tenantId": "tenant-retail-uk",
+    "correlationId": "0193f1a0-0001-7000-8000-0000000c0005",
+    "status": "DELIVERED",
+    "terminal": true,
+    "parked": false,
+    "park": null,
+    "blockedByEventId": null,
+    "reason": null,
+    "templateVersion": "appt_reminder@7",
+    "provider": { "messageId": "msg_4b9e07d2", "httpStatus": 202 },
+    "attempts": 1,
+    "firstAttemptAt": "2026-12-08T10:15:05.700Z",
+    "completedAt": "2026-12-08T10:15:05.900Z",
+    "source": { "topic": "crm.contact-events.v1", "partition": 17, "offset": 2004 },
     "adapterVersion": "1.4.0"
   }
 }
@@ -349,7 +406,6 @@ Topic: `contact.delivery-results.v1`. Kafka key: `customerId`, so results for a 
   "dataschema": "glue://contact-schemas/delivery-result/versions/1.0",
   "traceparent": "00-7a1c2e9f0b3d4c5e8f6a7b8c9d0e1f20-92a3b4c5d6e7f809-01",
   "data": {
-    "resultId": "9b2f5a7c-4d3e-5f80-b192-a3c4d5e6f704",
     "eventId": "0193f1a0-0001-7000-8000-000000000e02",
     "transitionSeq": 4,
     "customerId": "C123",
@@ -358,6 +414,7 @@ Topic: `contact.delivery-results.v1`. Kafka key: `customerId`, so results for a 
     "status": "DELIVERED",
     "terminal": true,
     "parked": false,
+    "park": null,
     "blockedByEventId": null,
     "reason": null,
     "templateVersion": "appt_reminder@8",
@@ -387,7 +444,7 @@ E3 then follows with `DELIVERED` at `transitionSeq` 4, and C123 is unparked.
 
 Every event ends in exactly one terminal status. Internal ledger states that are never published: `RECEIVED`, `IN_FLIGHT`.
 
-**Error and reason codes (13 codes):**
+**Error and reason codes (14 codes):**
 
 | Code | Category | Retryable? | Action |
 |---|---|---|---|
@@ -398,8 +455,9 @@ Every event ends in exactly one terminal status. Internal ledger states that are
 | `TEMPLATE_PARAM_MISSING` | VALIDATION | no | `REJECTED`, park |
 | `PAYLOAD_TOO_LARGE` | VALIDATION | no | `REJECTED`, park |
 | `CONSENT_NOT_GRANTED` | CONSENT | no | `SUPPRESSED_NO_CONSENT`, **not** parked |
-| `PROVIDER_REJECTED_4XX` | PROVIDER_PERMANENT | no | Provider 400/404/422: `REJECTED`, park |
+| `PROVIDER_REJECTED_4XX` | PROVIDER_PERMANENT | no | Provider 400/404/422, a business-conflict 409, or an **unrecognised** 409: `REJECTED`, park |
 | `RETRY_EXHAUSTED` | RETRY_EXHAUSTED | yes (auto) | `PARKED` after 8 attempts or 10 min (429 and open-circuit time excluded). Auto-retried every 5 min with the **same** `Idempotency-Key` (the outcome is unknown), **for at most 24 h**, which is the provider key-retention window (A3). After that it becomes operator-only, because a resend after the key has expired could duplicate. |
+| `IDEMPOTENCY_CONFLICT` | PROVIDER_PERMANENT | no | Provider `409 IDEMPOTENCY_KEY_REUSED` (same key, different payload): `REJECTED`, park, **page**. This is an adapter defect, because changed payloads always use `eventId:releaseId`. |
 | `HELD_BEHIND_BLOCKER` | ORDERING | yes (on release) | `PARKED`: a valid event held behind `blockedByEventId`. **Not** counted in `validation_failures_total`. |
 | `SEQUENCE_REGRESSION` | SEQUENCE | after a fix | Unknown event with `customersequence ≤ last_accepted_seq`: `REJECTED`, park |
 | `DUPLICATE_CONFLICT` | VALIDATION | no | Same `eventId` with a different payload hash: `REJECTED` (the original stands), page |
@@ -433,11 +491,23 @@ Content-Type: application/json
 
 { "externalRef": "C123", "channel": "SMS", "template": { "id": "appt_reminder", "version": "7" },
   "parameters": { "firstName": "Asha", "appointmentDate": "2026-12-12", "clinic": "Leeds Central" },
-  "sequence": 41 }        // sent only if the provider supports per-recipient ordering tokens (A3)
+  "sequence": 41 }        // = dispatchSeq for C123; sent only if the provider supports ordering tokens (A3, P4)
 
 202 Accepted  { "messageId": "msg_8f2d91c4" }
 429 Too Many Requests  Retry-After: 2
 ```
+
+**Provider response classification:** the 409 codes are assumed provider semantics (A3).
+
+| Response | Class | Action | Counts as an attempt? |
+|---|---|---|---|
+| 2xx | success | `DELIVERED` (ledger + outbox in one transaction) | n/a |
+| 429 | throttling | Honour `Retry-After`, AIMD halves the rate | **no** |
+| 5xx, timeout, connection error | transient | In-lane back-off 1 s up to 60 s, full jitter, for 8 attempts or 10 min, then `RETRY_EXHAUSTED` | yes |
+| 409 `IDEMPOTENCY_IN_PROGRESS` (same key, original still executing) | in progress | **Not a failure.** Re-poll with the same key (1 s up to 10 s). The customer's next event waits. After 10 min, `RETRY_EXHAUSTED` with the same key kept. | **no** |
+| 409 `IDEMPOTENCY_KEY_REUSED` (same key, different payload) | permanent defect | `REJECTED / IDEMPOTENCY_CONFLICT`, park, page | n/a |
+| 409 business conflict, or an unrecognised 409 | permanent | `REJECTED / PROVIDER_REJECTED_4XX`, park. A 409 is never blindly retried. | n/a |
+| 400 / 404 / 422 | permanent | `REJECTED / PROVIDER_REJECTED_4XX`, park | n/a |
 
 **Idempotency-Key rules:**
 
@@ -469,17 +539,28 @@ Headers: If-Match: <parked_customer.version>
 
 Errors: `403 TENANT_NOT_AUTHORISED`, `404 CUSTOMER_NOT_PARKED`, `409 RELEASE_IN_PROGRESS`, `412 VERSION_MISMATCH`, `422 CORRECTED_PAYLOAD_INVALID`, `403 APPROVAL_REQUIRED`.
 
+**Replay and release semantics** (the operations are distinct, and none can reorder a customer or duplicate silently):
+
+| Operation | Applies to | Provider call / Idempotency-Key | Duplicate risk | Ordering |
+|---|---|---|---|---|
+| **RETRY** | the blocking event of a parked customer, original payload | `eventId` if the outcome is unknown (`RETRY_EXHAUSTED`); `eventId:releaseId` if it was known-final (validation or 4xx) | none: an unknown outcome is deduped by the provider (P1); a known-final one was never accepted | owner-only drain, first in the held queue |
+| **REPLACE** | the blocking event, with a corrected payload (approver; the original is kept in `operator_audit`) | `eventId:releaseId`; the eventId identity is kept | none: the original was never accepted | takes the original's position |
+| **SKIP** | the blocking event (approver) | **no call**; becomes `SKIPPED` (terminal) | none | the drain continues with the next held event |
+| **REDELIVER** | an event that already **completed** (approver plus a mandatory dry run) | `eventId:replayId` | **an intentional, approved, audited duplicate.** The provider sends it again. | the customer is parked for the replay, and events are re-sent in their original relative order with nothing interleaved. It doesn't claim to restore historical order relative to later events already delivered. |
+| **results-only** | any event | **no call**; re-emits the current result with the same `id` | none | n/a |
+
 ## 4.10 Data models (Aurora PostgreSQL, pseudo-DDL)
 
 ```
 delivery_ledger (
   event_id uuid PK, tenant_id text, customer_id text, payload_sha256 bytea, template_version text,
+  dispatch_seq bigint,                                             -- per-customer dispatch order, sent as provider sequence (P4)
   status text CHECK (status IN ('RECEIVED','IN_FLIGHT','DELIVERED','SUPPRESSED_NO_CONSENT','REJECTED','PARKED','SKIPPED')),
   attempts int, provider_message_id text, last_error_code text,
   kafka_partition int, kafka_offset bigint, version int,           -- version = transitionSeq
   created_at timestamptz, updated_at timestamptz )                 -- retained 30 days
 
-customer_state ( tenant_id text, customer_id text, last_accepted_seq bigint, PK (tenant_id, customer_id) )
+customer_state ( tenant_id text, customer_id text, last_accepted_seq bigint, next_dispatch_seq bigint, PK (tenant_id, customer_id) )
 
 parked_customer (
   tenant_id text, customer_id text, kafka_partition int, blocking_event_id uuid, reason_code text,
@@ -502,13 +583,24 @@ outbox (
   topic text CHECK (topic IN ('contact.delivery-results.v1','contact.events.dlq.v1')),
   message_key text, headers jsonb, payload jsonb,
   result_id uuid NULL, created_at timestamptz, published_at timestamptz NULL,
-  INDEX (tenant_id, kafka_partition, outbox_id) WHERE published_at IS NULL )   -- published rows deleted after 24 h
+  INDEX (tenant_id, kafka_partition, outbox_id) WHERE published_at IS NULL )   -- published rows batch-deleted within 15 min
 
 operator_audit (                                                   -- append-only: INSERT grant only
   audit_id bigserial PK, at timestamptz, actor text, approver text NULL, action text,
   tenant_id text, customer_id text, event_id uuid NULL, replay_id uuid NULL,
   reason text, before jsonb, after jsonb, trace_id text )
 ```
+
+**Outbox capacity.** Kafka publication can fail independently of provider delivery, so the outbox is explicitly bounded:
+
+| Item | Value |
+|---|---|
+| Growth | ≤ 1 row per processed event + 1 per DLQ copy: ≤ about 90 rows/s per tenant, about 2 KB per row |
+| Unpublished cap | **250,000 rows per tenant** (about 46 min at full rate, about 500 MB); ≤ about 5 GB for 10 tenants, sized into Aurora storage |
+| Maximum unpublished age | target < 5 s. Warn at oldest > 60 s; page at > 300 s or at ≥ 50% of the cap |
+| Back-pressure | at **80% of the cap**, the tenant group stops taking new events (pauses partitions, stops dispatching), so no new rows are created. In-flight lanes finish and record their outcome. Resumes below 60%. The backlog stays in Kafka. |
+| Never discarded | unpublished rows are never deleted. The ledger remains the system of record, and `results-only` replay can re-emit any result. |
+| Cleanup | published rows are batch-deleted (≤ 10,000 per batch) **within 15 min of publication**, so the published set is ≤ about 81,000 rows per tenant |
 
 **Transaction patterns (pseudocode):**
 
