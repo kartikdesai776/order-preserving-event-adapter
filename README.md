@@ -15,7 +15,7 @@ This repo designs the integration service that consumes CRM customer-contact eve
 
 **C123.** E1 is `DELIVERED`. E2 fails validation, becomes `REJECTED`, and parks C123. E3 is held (`PARKED`, blocked by E2). The 20,000 other events keep flowing (about 220 s on one tenant, about 22 s across 10). After the operator's decision, E2 and then E3 are delivered and C123 is unparked.
 
-**Capacity.** The ceiling is 900 rps (10 tenants × 90). A 2-minute burst leaves a backlog of about 349,200 events (about 65 min to drain on an idle tenant). A 30-minute outage leaves up to about 2.04M events in Kafka, within 7-day retention. Aurora and the outbox are capped and alerted, so neither becomes an uncontrolled queue.
+**Capacity.** The ceiling is 900 rps (10 tenants × 90). A 2-minute burst leaves a backlog of about 349,200 events if it all hits one tenant (about 65 min to drain on an idle tenant), or about 252,000 in aggregate if spread evenly over 10 tenants. A 30-minute outage leaves up to about 2.04M events in Kafka, within 7-day retention. Aurora and the outbox are capped and alerted, so neither becomes an uncontrolled queue.
 
 **Limits stated, not hidden.** Ordering at the provider across an unclean rebalance relies on provider properties P1–P3. Sustained demand must stay below 90/s per tenant. All figures are calculations: nothing has been implemented or load-tested.
 
