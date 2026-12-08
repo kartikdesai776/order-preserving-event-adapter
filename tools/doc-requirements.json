@@ -24,5 +24,22 @@
       "Template catalog",
       "Out of scope"
     ]
+  },
+  "docs/02-sequence-normal.md": {
+    "mermaid": 1,
+    "mustContain": [
+      "Idempotency-Key",
+      "low watermark",
+      "token",
+      "delivery_ledger",
+      "DELIVERED",
+      "traceparent",
+      "Retry-After",
+      "commit",
+      "outbox",
+      "epoch",
+      "IN_FLIGHT",
+      "transitionSeq"
+    ]
   }
 }
