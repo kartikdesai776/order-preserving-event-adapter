@@ -51,7 +51,7 @@ function checkFile(file, req) {
     mermaid.forEach((src, i) => {
       const base = join('tmp', `${file.replace(/[\\/]/g, '_')}.${i + 1}.mmd`);
       writeFileSync(base, src);
-      const r = spawnSync('npx', ['mmdc', '-q', '-i', base, '-o', `${base}.svg`, '-p', 'tools/puppeteer.json'],
+      const r = spawnSync(`npx mmdc -q -i "${base}" -o "${base}.svg" -p tools/puppeteer.json`,
         { shell: true, encoding: 'utf8' });
       if (r.status !== 0) fail(file, `mermaid block ${i + 1} failed to render: ${(r.stderr || r.stdout).split('\n').find((l) => l.trim()) ?? 'unknown error'}`);
     });
