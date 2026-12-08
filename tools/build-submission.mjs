@@ -44,6 +44,8 @@ function section({ file, page }) {
 }
 
 const readme = readFileSync('README.md', 'utf8');
+const summaryMd = readme.slice(readme.indexOf('## Summary'), readme.indexOf('## Contents')).replace('## Summary', '# Summary');
+const summary = `<section class="text summary">${marked.parse(summaryMd)}</section>`;
 const keyDecisions = readme.slice(readme.indexOf('## Key decisions'), readme.indexOf('## How to verify'));
 const cover = `<section class="text cover">
   <h1>Contact Event Adapter</h1>
@@ -51,7 +53,7 @@ const cover = `<section class="text cover">
   <p>This is a <b>design</b> submission: diagrams, contracts, pseudocode and data models. Nothing in it has been implemented, deployed or load-tested; the capacity figures are calculations from the brief's constraints and the stated assumptions.</p>
   <h2>Contents</h2>
   <ol>
-    <li>Component diagram</li><li>Normal-flow sequence</li><li>Poison-message sequence (C123)</li>
+    <li>Summary (next page)</li><li>Component diagram</li><li>Normal-flow sequence</li><li>Poison-message sequence (C123)</li>
     <li>Event contracts and sample JSON</li><li>System design explanation (two pages)</li><li>Requirement mapping and final checklist</li>
   </ol>
   ${marked.parse(keyDecisions)}
@@ -102,7 +104,7 @@ function printPdf(htmlFile, pdfFile) {
 const page = (b) => `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Contact Event Adapter: Final Submission</title><style>${css}${explanationCss}</style></head><body>${b}</body></html>`;
 
 const htmlPath = join(BUILD, 'final-submission.html');
-writeFileSync(htmlPath, page(cover + SECTIONS.map(section).join('\n')));
+writeFileSync(htmlPath, page(cover + summary + SECTIONS.map(section).join('\n')));
 console.log(`FINAL PAGES ${printPdf(htmlPath, OUT)}`);
 
 // Verify the explanation's page count as laid out in the final PDF: same CSS, same A4 page, the section starts on a new page.
@@ -111,3 +113,10 @@ writeFileSync(expHtml, page(section(SECTIONS[4]).replace('<section class="text e
 const expPages = printPdf(expHtml, join(BUILD, 'explanation-in-final.pdf'));
 console.log(`EXPLANATION PAGES IN FINAL PDF ${expPages}`);
 if (expPages > 2) { console.log('FAIL explanation exceeds 2 pages in Final-Submission.pdf'); process.exit(1); }
+
+// The summary must fit on one A4 page.
+const sumHtml = join(BUILD, 'summary-in-final.html');
+writeFileSync(sumHtml, page(summary.replace('<section class="text summary">', '<section class="text summary" style="break-before:auto">')));
+const sumPages = printPdf(sumHtml, join(BUILD, 'summary-in-final.pdf'));
+console.log(`SUMMARY PAGES IN FINAL PDF ${sumPages}`);
+if (sumPages > 1) { console.log('FAIL summary exceeds 1 page'); process.exit(1); }

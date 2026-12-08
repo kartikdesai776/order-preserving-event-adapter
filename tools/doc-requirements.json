@@ -5,7 +5,9 @@
       "docs/brief.md",
       "npm run check",
       "submission/Final-Submission.pdf",
-      "P1"
+      "P1",
+      "## Summary",
+      "349,200"
     ]
   },
   "docs/01-component-diagram.md": {
@@ -26,7 +28,8 @@
       "outbox",
       "Template catalog",
       "Out of scope",
-      "replay_request"
+      "replay_request",
+      "all 48 partitions"
     ]
   },
   "docs/02-normal-flow-sequence.md": {
@@ -173,7 +176,9 @@
       "SKIPPED",
       "100 buffered events",
       "OUTCOME_UNKNOWN",
-      "349,200"
+      "349,200",
+      "all 48 partitions",
+      "exempt until released"
     ]
   },
   "docs/06-requirement-mapping.md": {
