@@ -21,7 +21,7 @@
 |---|---|
 | Rate limit and tenants | The provider allows 100 requests/s per tenant; we use **90 rps** (burst 10) from a shared Redis token bucket, one token per HTTP attempt, AIMD on 429. One consumer group per tenant (`contact-adapter.<tenantId>`, at most 10), so a throttled tenant pauses only itself. |
 | Peak vs sustained | 1,000/s is a **temporary peak**. The aggregate ceiling is 10 × 90 = **900 rps**. **Sustained** aggregate demand must stay < 900/s, and each tenant < 90/s; else a higher quota is needed (lag alerts). |
-| Burst (3,000/s for 2 min) | About 360k events of Kafka lag, draining at **backlog / (90 − tenant inflow)**; about 67 min if one tenant is otherwise idle. |
+| Burst (3,000/s for 2 min) | **360,000** events arrive; 10,800 are delivered meanwhile (90/s), so the **backlog** is about **349,200** events of Kafka lag, draining at **backlog / (90 − tenant inflow)**: about 65 min if the tenant is otherwise idle. |
 | Outage (30 min) | Circuit opens, partitions pause; nothing is parked, dead-lettered or written to the outbox. Worst case in Kafka: **1.8M** events (~2 GB) at the 1,000/s peak, **2.04M** (~2.1 GB) with an overlapping burst; 7-day retention. Drains at **backlog / (900 − aggregate inflow)** (per tenant: 90 − tenant inflow), e.g. ~85 min at 500/s. |
 | 20,000 others | Reading them takes under 1 s. Delivery takes about 220 s if all are on C123's tenant, or about 22 s if spread over 10 tenants. C123 adds nothing to either. |
 

@@ -24,7 +24,7 @@ Every item from [brief.md](brief.md) is quoted verbatim in the first column of �
 | One component diagram | [01](01-component-diagram.md), [SVG](assets/01-component-diagram.svg) | One hand-laid-out SVG with a numbered main path, a legend and out-of-scope boundaries; trust boundaries listed under it. |
 | One normal-flow sequence and one poison-message sequence | [02](02-normal-flow-sequence.md), [03](03-poison-message-sequence.md) | One Mermaid sequence each; 02 includes the 429 and rebalance variations, 03 the RETRY, REPLACE and SKIP branches. |
 | Sample input and output event JSON | [04 §4.2, §4.4](04-event-contracts-and-json.md#42-sample-input-events) | Inputs E1–E5; results for DELIVERED, REJECTED, PARKED, SUPPRESSED_NO_CONSENT, another customer's DELIVERED, and E2 after RETRY. |
-| A maximum two-page explanation of ordering, scaling and recovery | [05](05-system-design-explanation.md), [PDF](05-system-design-explanation.pdf) | Renders to 2 A4 pages, enforced by `npm run check`. |
+| A maximum two-page explanation of ordering, scaling and recovery | [05](05-system-design-explanation.md), [PDF](05-system-design-explanation.pdf) | Verified at 2 A4 pages, including A1–A8, both in the standalone PDF and as laid out inside [Final-Submission.pdf](../submission/Final-Submission.pdf); `npm run check` fails if either exceeds 2. |
 
 ## 6.3 Given constraints
 
@@ -79,7 +79,7 @@ Every item from [brief.md](brief.md) is quoted verbatim in the first column of �
 | Deliverable: normal-flow sequence | [02](02-normal-flow-sequence.md) | Done, checked (Mermaid renders) |
 | Deliverable: poison-message sequence | [03](03-poison-message-sequence.md) | Done, checked (Mermaid renders) |
 | Deliverable: sample input and output JSON | [04](04-event-contracts-and-json.md) | Done, checked |
-| Deliverable: explanation, at most two pages | [05 PDF](05-system-design-explanation.pdf) | Done, checked (2 A4 pages) |
+| Deliverable: explanation, at most two pages | [05 PDF](05-system-design-explanation.pdf) | Done, checked: 2 A4 pages standalone and 2 inside Final-Submission.pdf (verified by `npm run check`) |
 | Combined submission document | [submission/Final-Submission.pdf](../submission/Final-Submission.pdf) | Done, built by `npm run check` |
 | Six given constraints | §6.3 | Done (design) |
 | Scope boundaries and stated assumptions | §6.4, [05 Assumptions](05-system-design-explanation.md#assumptions) | Done (design) |

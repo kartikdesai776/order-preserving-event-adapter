@@ -172,7 +172,8 @@
       "PARKED",
       "SKIPPED",
       "100 buffered events",
-      "OUTCOME_UNKNOWN"
+      "OUTCOME_UNKNOWN",
+      "349,200"
     ]
   },
   "docs/06-requirement-mapping.md": {

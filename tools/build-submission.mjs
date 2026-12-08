@@ -19,7 +19,7 @@ const SECTIONS = [
   { file: 'docs/02-normal-flow-sequence.md', page: 'diagram' },
   { file: 'docs/03-poison-message-sequence.md', page: 'diagram' },
   { file: 'docs/04-event-contracts-and-json.md', page: 'text' },
-  { file: 'docs/05-system-design-explanation.md', page: 'text' },
+  { file: 'docs/05-system-design-explanation.md', page: 'text explanation' },
   { file: 'docs/06-requirement-mapping.md', page: 'text' },
 ];
 
@@ -84,12 +84,30 @@ section.diagram .fig img { width: 100%; max-height: 330mm; object-fit: contain; 
 section.diagram-landscape .fig img { width: 100%; max-height: 240mm; object-fit: contain; }
 `;
 
-const body = cover + SECTIONS.map(section).join('\n');
-const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Contact Event Adapter: Final Submission</title><style>${css}</style></head><body>${body}</body></html>`;
-const htmlPath = join(BUILD, 'final-submission.html');
-writeFileSync(htmlPath, html);
+// Section 05 uses tools/print.css (scoped), so it lays out exactly as the standalone 2-page explanation PDF.
+const explanationCss = readFileSync('tools/print.css', 'utf8').split('\n')
+  .filter((l) => l.trim() && !l.startsWith('@page'))
+  .map((l) => {
+    const i = l.indexOf('{');
+    const sel = l.slice(0, i).split(',').map((x) => (x.trim() === 'body' ? 'section.explanation' : `section.explanation ${x.trim()}`)).join(', ');
+    return `${sel} ${l.slice(i)}`;
+  })
+  .join('\n');
 
-const r = spawnSync(EDGE, ['--headless=new', '--disable-gpu', '--no-pdf-header-footer', '--allow-file-access-from-files', `--print-to-pdf=${OUT}`, pathToFileURL(htmlPath).href], { encoding: 'utf8' });
-if (r.status !== 0 || !existsSync(OUT)) { console.log(`FAIL pdf render: ${r.stderr}`); process.exit(1); }
-const pages = (readFileSync(OUT).toString('latin1').match(/\/Type\s*\/Page(?!s)/g) ?? []).length;
-console.log(`FINAL PAGES ${pages}`);
+function printPdf(htmlFile, pdfFile) {
+  const r = spawnSync(EDGE, ['--headless=new', '--disable-gpu', '--no-pdf-header-footer', '--allow-file-access-from-files', `--print-to-pdf=${pdfFile}`, pathToFileURL(htmlFile).href], { encoding: 'utf8' });
+  if (r.status !== 0 || !existsSync(pdfFile)) { console.log(`FAIL pdf render: ${r.stderr}`); process.exit(1); }
+  return (readFileSync(pdfFile).toString('latin1').match(/\/Type\s*\/Page(?!s)/g) ?? []).length;
+}
+const page = (b) => `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Contact Event Adapter: Final Submission</title><style>${css}${explanationCss}</style></head><body>${b}</body></html>`;
+
+const htmlPath = join(BUILD, 'final-submission.html');
+writeFileSync(htmlPath, page(cover + SECTIONS.map(section).join('\n')));
+console.log(`FINAL PAGES ${printPdf(htmlPath, OUT)}`);
+
+// Verify the explanation's page count as laid out in the final PDF: same CSS, same A4 page, the section starts on a new page.
+const expHtml = join(BUILD, 'explanation-in-final.html');
+writeFileSync(expHtml, page(section(SECTIONS[4]).replace('<section class="text explanation">', '<section class="text explanation" style="break-before:auto">')));
+const expPages = printPdf(expHtml, join(BUILD, 'explanation-in-final.pdf'));
+console.log(`EXPLANATION PAGES IN FINAL PDF ${expPages}`);
+if (expPages > 2) { console.log('FAIL explanation exceeds 2 pages in Final-Submission.pdf'); process.exit(1); }
