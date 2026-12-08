@@ -66,5 +66,36 @@
       "transitionSeq",
       "customer_blocked_duration"
     ]
+  },
+  "docs/04-contracts.md": {
+    "mermaid": 0,
+    "jsonStatusEnum": true,
+    "mustContain": [
+      "specversion",
+      "com.crm.contact.requested",
+      "com.adapter.contact.delivery-result",
+      "dataschema",
+      "tenantid",
+      "correlationid",
+      "customersequence",
+      "resultId",
+      "UUIDv5",
+      "BACKWARD",
+      "UNSUPPORTED_VERSION",
+      "DUPLICATE_CONFLICT",
+      "SKIPPED_BY_OPERATOR",
+      "CONSENT_NOT_GRANTED",
+      "SEQUENCE_REGRESSION",
+      "transitionSeq",
+      "templateversion",
+      "Terminal?",
+      "outbox",
+      "404 CUSTOMER_NOT_PARKED",
+      "412 VERSION_MISMATCH",
+      "delivery_ledger",
+      "parked_event",
+      "partition_lease",
+      "operator_audit"
+    ]
   }
 }
