@@ -165,13 +165,13 @@ Topic: `contact.delivery-results.v1`. Kafka key: `customerId`, so results for a 
 |---|---|---|
 | `id` / `data.resultId` | UUID | `UUIDv5(namespace, eventId + ":" + transitionSeq)`. Deterministic, so a republished duplicate has the same ID. |
 | `data.eventId` | UUID | The input event |
-| `data.transitionSeq` | int | The ledger `version` after this transition. Increases for each event; gaps are normal, because `IN_FLIGHT` produces no result. **Consumers keep the highest `transitionSeq` per `eventId`.** |
+| `data.transitionSeq` | int | The ledger `version` after this transition: RECEIVED = 1, then +1 per transition, so a DELIVERED result is at least 3. Increases for each event; gaps are normal, because `RECEIVED` and `IN_FLIGHT` produce no result. **Consumers keep the highest `transitionSeq` per `eventId`.** |
 | `data.customerId`, `data.tenantId`, `data.correlationId` | string / UUID | Copied from the input |
 | `data.status` | enum | `DELIVERED`, `SUPPRESSED_NO_CONSENT`, `REJECTED`, `PARKED` or `SKIPPED` |
 | `data.terminal` | bool | Fixed by status (table 4.5) |
 | `data.parked` | bool | Whether the customer is parked as a result of this event |
 | `data.blockedByEventId` | UUID or null | For `PARKED`, the event blocking the customer |
-| `data.reason` | object or null | `{ code, category, retryable, detail }`. `detail` never contains PII. |
+| `data.reason` | object or null | `{ code, category: VALIDATION, CONSENT, PROVIDER_PERMANENT, RETRY_EXHAUSTED, SEQUENCE, ORDERING or OPERATOR, retryable, detail }`. `detail` never contains PII. |
 | `data.templateVersion` | string or null | The resolved template version (A8) |
 | `data.provider` | object or null | `{ messageId, httpStatus }` |
 | `data.attempts` | int | Number of provider attempts counted (429s excluded) |
@@ -197,7 +197,7 @@ Topic: `contact.delivery-results.v1`. Kafka key: `customerId`, so results for a 
   "data": {
     "resultId": "5d0c7b3e-2f1a-5c4b-9e8d-7a6b5c4d3e01",
     "eventId": "0193f1a0-0001-7000-8000-000000000e01",
-    "transitionSeq": 2,
+    "transitionSeq": 3,
     "customerId": "C123",
     "tenantId": "tenant-retail-uk",
     "correlationId": "0193f1a0-0001-7000-8000-0000000c0001",
@@ -283,9 +283,9 @@ Topic: `contact.delivery-results.v1`. Kafka key: `customerId`, so results for a 
     "parked": true,
     "blockedByEventId": "0193f1a0-0001-7000-8000-000000000e02",
     "reason": {
-      "code": "TEMPLATE_PARAM_MISSING",
-      "category": "VALIDATION",
-      "retryable": false,
+      "code": "HELD_BEHIND_BLOCKER",
+      "category": "ORDERING",
+      "retryable": true,
       "detail": "held behind blocking event 0193f1a0-0001-7000-8000-000000000e02"
     },
     "templateVersion": null,
@@ -382,12 +382,12 @@ E3 then follows with `DELIVERED` at `transitionSeq` 4, and C123 is unparked.
 | `DELIVERED` | Yes | The provider accepted the request (2xx, A6) | nothing |
 | `SUPPRESSED_NO_CONSENT` | Yes | Consent was not GRANTED, so the provider wasn't called | nothing |
 | `SKIPPED` | Yes | An operator skipped the event, with an approver | nothing |
-| `REJECTED` | No | Permanent failure; the customer is parked and **awaiting correction** | `DELIVERED`, `SUPPRESSED_NO_CONSENT`, `SKIPPED` |
-| `PARKED` | No | Held behind `blockedByEventId`, or spilled or replayed | `DELIVERED`, `SUPPRESSED_NO_CONSENT`, `REJECTED`, `SKIPPED` |
+| `REJECTED` | No | Permanent failure; the customer is parked and **awaiting correction** | `DELIVERED`, `SUPPRESSED_NO_CONSENT`, `SKIPPED`, or `REJECTED` again (a RETRY can fail again, with a new transitionSeq) |
+| `PARKED` | No | Either the **blocking** event after retries were exhausted (`RETRY_EXHAUSTED`), or **held** behind `blockedByEventId` (`HELD_BEHIND_BLOCKER`), or spilled or replayed | `DELIVERED`, `SUPPRESSED_NO_CONSENT`, `REJECTED`, `SKIPPED` |
 
 Every event ends in exactly one terminal status. Internal ledger states that are never published: `RECEIVED`, `IN_FLIGHT`.
 
-**Error codes (12):**
+**Error and reason codes (13 codes):**
 
 | Code | Category | Retryable? | Action |
 |---|---|---|---|
@@ -399,7 +399,8 @@ Every event ends in exactly one terminal status. Internal ledger states that are
 | `PAYLOAD_TOO_LARGE` | VALIDATION | no | `REJECTED`, park |
 | `CONSENT_NOT_GRANTED` | CONSENT | no | `SUPPRESSED_NO_CONSENT`, **not** parked |
 | `PROVIDER_REJECTED_4XX` | PROVIDER_PERMANENT | no | Provider 400/404/422: `REJECTED`, park |
-| `RETRY_EXHAUSTED` | RETRY_EXHAUSTED | yes (auto) | `PARKED` after 8 attempts or 10 min (429 and open-circuit time excluded). Auto-retried every 5 min. |
+| `RETRY_EXHAUSTED` | RETRY_EXHAUSTED | yes (auto) | `PARKED` after 8 attempts or 10 min (429 and open-circuit time excluded). Auto-retried every 5 min with the **same** `Idempotency-Key` (the outcome is unknown), **for at most 24 h**, which is the provider key-retention window (A3). After that it becomes operator-only, because a resend after the key has expired could duplicate. |
+| `HELD_BEHIND_BLOCKER` | ORDERING | yes (on release) | `PARKED`: a valid event held behind `blockedByEventId`. **Not** counted in `validation_failures_total`. |
 | `SEQUENCE_REGRESSION` | SEQUENCE | after a fix | Unknown event with `customersequence ≤ last_accepted_seq`: `REJECTED`, park |
 | `DUPLICATE_CONFLICT` | VALIDATION | no | Same `eventId` with a different payload hash: `REJECTED` (the original stands), page |
 | `SKIPPED_BY_OPERATOR` | OPERATOR | n/a | `SKIPPED` (terminal), audited, with an approver |
@@ -426,7 +427,7 @@ Illustrative only; the provider's real contract is not redesigned.
 ```
 POST https://api.provider.example/v1/messages
 Authorization: Bearer <OAuth2 client-credentials token for tenant-retail-uk>
-Idempotency-Key: 0193f1a0-0001-7000-8000-000000000e01        (eventId; eventId:replayId on replay redelivery)
+Idempotency-Key: 0193f1a0-0001-7000-8000-000000000e01        (see key rules below)
 traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
 Content-Type: application/json
 
@@ -438,22 +439,35 @@ Content-Type: application/json
 429 Too Many Requests  Retry-After: 2
 ```
 
+**Idempotency-Key rules:**
+
+| Situation | Key | Why |
+|---|---|---|
+| First send, transient retries, `IN_FLIGHT` reconcile, `RETRY_EXHAUSTED` auto-retry (≤ 24 h) | `eventId` | The outcome is unknown, so the provider must dedup |
+| Operator RETRY or REPLACE when the prior outcome is **known-final**: never reached the provider (validation), or the provider returned a final 4xx | `eventId:releaseId` | Reusing `eventId` would return the cached 4xx, or fail on a body mismatch, so the customer could never be released |
+| Replay `redeliver` | `eventId:replayId` | A deliberate resend, approved |
+
 ## 4.9 Operator API excerpt
 
-Authentication is SSO with OIDC. Roles are `adapter-viewer`, `adapter-operator` and `adapter-approver`. Every mutating call writes to `operator_audit`.
+Authentication is SSO with OIDC. Roles are `adapter-viewer`, `adapter-operator` and `adapter-approver`, and they are **tenant-scoped**: the token carries a `tenants` claim, and every call is authorised against the `{tenantId}` in its path. An operator for tenant A can't see or act on tenant B. Every mutating call writes to `operator_audit`.
 
 ```
-GET  /v1/parked?tenantId=&reason=&olderThan=                               adapter-viewer
-GET  /v1/parked/{customerId}                                               adapter-viewer (payloads redacted)
-POST /v1/parked/{customerId}/retry   {reason}                              adapter-operator
-POST /v1/parked/{customerId}/replace {eventId, correctedPayload, reason}   adapter-operator + adapter-approver
-POST /v1/parked/{customerId}/skip    {eventId, reason}                     adapter-operator + adapter-approver
-POST /v1/replays {mode: results-only|redeliver, from, to, filter, dryRun, reason}
+GET  /v1/tenants/{tenantId}/parked?reason=&templateId=&olderThan=           adapter-viewer
+GET  /v1/tenants/{tenantId}/parked/{customerId}                             adapter-viewer (payloads redacted)
+POST /v1/tenants/{tenantId}/parked/{customerId}/retry   {reason}            adapter-operator
+POST /v1/tenants/{tenantId}/parked/{customerId}/replace {eventId, correctedPayload, reason}
+                                                                           adapter-operator + adapter-approver
+POST /v1/tenants/{tenantId}/parked/{customerId}/skip    {eventId, reason}   adapter-operator + adapter-approver
+POST /v1/tenants/{tenantId}/parked:retry {reasonCode, templateId, parkedBefore, dryRun, reason}
+                                                                           bulk RETRY after a mass poisoning (e.g. a bad template deploy):
+                                                                           adapter-operator + adapter-approver, dry run returns counts,
+                                                                           one audit row per customer, owners still drain each customer in order
+POST /v1/tenants/{tenantId}/replays {mode: results-only|redeliver, from, to, filter, dryRun, reason}
                                                                            redeliver: adapter-operator + adapter-approver
 Headers: If-Match: <parked_customer.version>
 ```
 
-Errors: `404 CUSTOMER_NOT_PARKED`, `409 RELEASE_IN_PROGRESS`, `412 VERSION_MISMATCH`, `422 CORRECTED_PAYLOAD_INVALID`, `403 APPROVAL_REQUIRED`.
+Errors: `403 TENANT_NOT_AUTHORISED`, `404 CUSTOMER_NOT_PARKED`, `409 RELEASE_IN_PROGRESS`, `412 VERSION_MISMATCH`, `422 CORRECTED_PAYLOAD_INVALID`, `403 APPROVAL_REQUIRED`.
 
 ## 4.10 Data models (Aurora PostgreSQL, pseudo-DDL)
 

@@ -23,7 +23,7 @@ sequenceDiagram
   AD->>AD: transform to provider request
   AD->>RL: take 1 token (90 rps, burst 10)
   RL-->>AD: granted
-  AD->>DB: INSERT ledger E1 RECEIVED→IN_FLIGHT, version 1, WHERE lease epoch = 7
+  AD->>DB: INSERT ledger E1 RECEIVED (version 1), then RECEIVED→IN_FLIGHT (version 2), WHERE lease epoch = 7
   DB-->>AD: ok (fence passed)
   AD->>PR: POST /v1/messages, Idempotency-Key: E1, traceparent, OAuth2
   alt 429 Too Many Requests
@@ -32,12 +32,12 @@ sequenceDiagram
     AD->>AD: wait Retry-After, then take a token and re-POST with same Idempotency-Key
   end
   PR-->>AD: 202 Accepted, providerMessageId
-  AD->>DB: BEGIN: ledger IN_FLIGHT→DELIVERED (version 2, epoch 7), INSERT outbox result (transitionSeq 2), COMMIT
+  AD->>DB: BEGIN: ledger IN_FLIGHT→DELIVERED (version 3, epoch 7), INSERT outbox result (transitionSeq 3), COMMIT
   DB-->>AD: committed
   AD->>AD: mark offset 1001 done, advance low watermark
   AD->>IN: commit offset up to the low watermark
   OB->>DB: SELECT unpublished outbox rows ORDER BY outbox_id
-  OB->>RS: publish DELIVERED result (resultId = UUIDv5(E1:2), key C123)
+  OB->>RS: publish DELIVERED result (resultId = UUIDv5(E1:3), key C123)
   RS-->>OB: ack (acks=all, idempotent producer)
   OB->>DB: mark outbox row published
 
@@ -59,7 +59,7 @@ sequenceDiagram
 5. **Throttle.** Every HTTP attempt costs one token from the tenant's bucket.
 6. **Fence, then dispatch.** The `→ IN_FLIGHT` write is conditional on the lease epoch, so a pod that has lost its lease can't send.
 7. **Deliver.** `Idempotency-Key = eventId` makes resends safe. A 429 honours `Retry-After`, halves the tenant's rate, and **doesn't count as an attempt**.
-8. **Record.** One transaction writes the ledger transition and the outbox row (`transitionSeq = version`).
+8. **Record.** One transaction writes the ledger transition and the outbox row (`transitionSeq = version`). The versions run RECEIVED 1, IN_FLIGHT 2, DELIVERED 3, so E1 is delivered at transitionSeq 3.
 9. **Commit.** The offset is committed at the low watermark once the outcome is durable in Aurora.
 10. **Publish.** The outbox publisher emits the result in `outbox_id` order. A duplicate after a crash carries the same `resultId`.
 11. **Rebalance.** A cooperative hand-off plus epoch fencing, then reconcile `IN_FLIGHT` before advancing. This keeps E1 accepted before E2, even if an old HTTP request was still on the wire.

@@ -18,7 +18,7 @@ sequenceDiagram
   IN->>AD: E1 (C123, offset 2001)
   AD->>PR: validated, token, fenced IN_FLIGHT, POST Idempotency-Key E1
   PR-->>AD: 202 Accepted
-  AD->>DB: ledger E1 DELIVERED + outbox result (transitionSeq 2)
+  AD->>DB: ledger E1 DELIVERED + outbox result (transitionSeq 3)
 
   IN->>AD: E2 (C123, offset 2002)
   AD->>AD: validate: TEMPLATE_PARAM_MISSING (permanent, no retry loop)
@@ -42,20 +42,26 @@ sequenceDiagram
   end
 
   Note over AD,OP: Alerts: parked_customers > 0, oldest_parked_age > 15 min,<br/>customer_blocked_duration > 1 h (warn), > 4 h (escalate)
-  OP->>AD: GET /v1/parked/C123 (redacted view: E2 blocking, E3 held)
+  OP->>AD: GET /v1/tenants/tenant-retail-uk/parked/C123 (tenant-scoped RBAC, redacted view: E2 blocking, E3 held)
   alt RETRY (template or config fixed)
-    OP->>AD: POST /v1/parked/C123/retry
+    OP->>AD: POST /v1/tenants/tenant-retail-uk/parked/C123/retry
+    AD->>DB: operator_audit row, parked_customer state RELEASE_REQUESTED
+    Note over AD: Only the partition owner drains (fenced by epoch 7)
+    AD->>PR: E2 re-validated, token, POST Idempotency-Key eventId:releaseId (prior outcome known-final)
+    PR-->>AD: 202 Accepted
+    AD->>DB: ledger E2 REJECTED→IN_FLIGHT→DELIVERED (transitionSeq 4) + outbox result
   else REPLACE (corrected E2 prime, needs approver)
-    OP->>AD: POST /v1/parked/C123/replace {eventId E2, correctedPayload, reason} + approver
+    OP->>AD: POST /v1/tenants/tenant-retail-uk/parked/C123/replace {eventId E2, correctedPayload, reason} + approver
+    AD->>DB: operator_audit row, parked_customer state RELEASE_REQUESTED
+    AD->>PR: E2 prime validated, token, POST Idempotency-Key eventId:releaseId
+    PR-->>AD: 202 Accepted
+    AD->>DB: ledger E2 REJECTED→IN_FLIGHT→DELIVERED (transitionSeq 4) + outbox result
   else SKIP (needs approver)
-    OP->>AD: POST /v1/parked/C123/skip {eventId E2, reason} + approver, E2 becomes SKIPPED (terminal)
+    OP->>AD: POST /v1/tenants/tenant-retail-uk/parked/C123/skip {eventId E2, reason} + approver
+    AD->>DB: operator_audit row, E2 REJECTED→SKIPPED (terminal, transitionSeq 3) + outbox result, RELEASE_REQUESTED
+    Note over AD: E2 is never sent, the drain goes straight to E3
   end
-  AD->>DB: operator_audit row (actor, approver, before/after, reason), parked_customer state RELEASE_REQUESTED
 
-  Note over AD: Only the partition owner drains (fenced by epoch 7)
-  AD->>PR: E2 (or E2 prime) re-validated, token, POST Idempotency-Key E2
-  PR-->>AD: 202 Accepted
-  AD->>DB: ledger E2 REJECTED→IN_FLIGHT→DELIVERED (transitionSeq 4) + outbox result
   AD->>PR: E3, POST Idempotency-Key E3
   PR-->>AD: 202 Accepted
   AD->>DB: ledger E3 DELIVERED + outbox, held queue empty, DELETE parked_customer (same transaction)
