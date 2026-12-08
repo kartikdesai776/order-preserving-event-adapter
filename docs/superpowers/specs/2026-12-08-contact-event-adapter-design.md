@@ -53,7 +53,7 @@ The reviewers grade six things, and every one must be visibly answered: boundary
 AWS, chosen as the cloud:
 - **Amazon MSK (Kafka).** Gives per-key ordering through partitions, retention long enough to hold the outage backlog, and pause/resume for back-pressure. Uses IAM auth and topic ACLs.
 - **Adapter on Amazon EKS.** A stateless consumer-group deployment with horizontal scaling. Service identity comes through IRSA (IAM roles for service accounts).
-- **Aurora PostgreSQL.** Holds the delivery ledger (dedup), the parked-customer store, and the operator audit log. It is the source of truth for event status.
+- **Aurora PostgreSQL.** Holds the delivery ledger (dedup), the parked-customer store, the partition leases, the **transactional outbox**, and the operator audit log. It is the source of truth for event status. Every publication to Kafka (results and DLQ) is written to the outbox in the same transaction as the state change that causes it.
 - **ElastiCache Redis.** A distributed token bucket for each provider tenant (atomic Lua script).
 - **AWS Glue Schema Registry.** Versioned schemas for the input and result events, with BACKWARD compatibility.
 - **Secrets Manager + KMS.** Provider OAuth client credentials and encryption at rest.
@@ -61,27 +61,43 @@ AWS, chosen as the cloud:
 
 ## 6. Assumptions that materially change correctness or capacity
 
-- **A1. The CRM keys its topic by `customerId`.** Kafka then keeps per-customer order within a partition. If the source is not keyed, per-customer order is lost before the adapter sees it, and re-keying can't recover it. This is a precondition we state, not something we redesign.
-- **A2. The provider tenant is in the event (`tenantId`), and each tenant gets its own adapter consumer group** (§7.2). Every group reads the whole input topic and handles only its tenant's events. A tenant that is throttled, in an outage, or over quota pauses only its own group, never other tenants' customers. Reading 1,000/s per group is cheap. **Capacity consequence:** one tenant can never be served faster than 100 rps (90 rps working rate). The 1,000/s peak and the 3,000/s burst are therefore absorbed as Kafka lag and drained at `backlog / (90 − tenant inflow)`. For example, a 2-minute 3,000/s burst on one tenant is about 360k events, which takes about 67 min to drain if the tenant's other traffic is near zero. The design holds only if each tenant's **long-run average inflow is below 90/s**. If a tenant sustains more than that, no adapter design can keep up. It needs a higher provider quota, which is outside scope. We state this rather than hide it, and lag-time alerts (§10) catch it before Kafka retention (A5) is at risk. That keeps the broker a *bounded, monitored* buffer, not an uncontrolled queue.
-- **A3. The provider accepts an idempotency key** (`Idempotency-Key: <eventId>`). Without it, a timeout after the provider has already accepted a request can produce a duplicate send. The design then gives at-least-once delivery to the provider instead of effectively-once. Stated explicitly.
+- **A1. The source preserves business order.** All four of these must hold; the adapter can't create order the source never had.
+  - The CRM keys its topic by `customerId`.
+  - It publishes each customer's events **in their intended business order**.
+  - Its producer keeps that order across retries and concurrent sends (`enable.idempotence=true`, `max.in.flight.requests.per.connection ≤ 5`, `acks=all`).
+  - It never publishes the same customer from two producers at once without coordination.
+
+  Kafka only preserves *append* order. It can't tell whether the CRM appended E2 before E1 by mistake. A monotonically increasing `customersequence` per customer is **strongly preferred**, and the adapter uses it to detect gaps and regressions (§7.4). This is a precondition we state, not something we redesign.
+- **A2. The provider tenant is in the event (`tenantId`), and each tenant gets its own adapter consumer group** (§7.2). Every group reads the whole input topic and handles only its tenant's events. A tenant that is throttled, in an outage, or over quota pauses only its own group, never other tenants' customers.
+
+**Tenant count is assumed small and bounded: at most 10.**
+- **Cost:** each group re-reads the full stream. At 10 tenants that is 10 × 1,000/s × about 1 KB, roughly 10 MB/s of extra MSK egress, plus 10 consumer groups to operate. That is acceptable at this scale.
+- **Above 10 tenants, or if the re-read cost matters:** the evolution path is a stateless **tenant router**, `crm.contact-events.v1` → `contact.events.<tenantId>.v1`. Each tenant topic stays keyed by customerId, so per-customer order is preserved, because the router reads each source partition in order and produces with the same key and an idempotent producer. This adds one hop and one component, so it isn't built until the tenant count needs it. **Capacity consequence:** one tenant can never be served faster than 100 rps (90 rps working rate). The 1,000/s peak and the 3,000/s burst are therefore absorbed as Kafka lag and drained at `backlog / (90 − tenant inflow)`. For example, a 2-minute 3,000/s burst on one tenant is about 360k events, which takes about 67 min to drain if the tenant's other traffic is near zero. The design holds only if each tenant's **long-run average inflow is below 90/s**. If a tenant sustains more than that, no adapter design can keep up. It needs a higher provider quota, which is outside scope. We state this rather than hide it, and lag-time alerts (§10) catch it before Kafka retention (A5) is at risk. That keeps the broker a *bounded, monitored* buffer, not an uncontrolled queue.
+- **A3. The provider accepts an idempotency key** (`Idempotency-Key: <eventId>`) **and keeps it for at least 24 hours.** A retry with the same key returns the original outcome and is not processed again. The ordering guarantee across a rebalance (§7.2) and the exactly-once effect both rest on this.
+  - **If the provider has no idempotency keys:** a timeout after the provider accepted a request can produce a duplicate. A rare zombie-owner window can also produce out-of-order acceptance. The guarantee weakens to at-least-once delivery, with ordering kept except in that window.
+  - **If the provider supports a per-recipient sequence or fencing token:** we send `customerSequence` as that token, so the provider itself rejects out-of-order requests. That is the strongest guarantee available, and we use it whenever it exists.
+  - These limits are stated, not hidden.
 - **A4. The provider resolves the recipient address from `customerId`, or the address is in `parameters`.** The brief's payload has no address field, and we add none.
 - **A5. Kafka retention of at least 7 days** on the input topic. That comfortably covers a 30-minute outage (about 1.8M events, roughly 2 GB at about 1 KB each) plus a drain window.
 - **A6. A "delivered" result means the provider accepted the request** (2xx). Handset or inbox delivery receipts are out of scope.
-- **A7. Event time and order come from Kafka offsets within a key.** If `customerSequence` is present, it is used only to drop stale duplicates and to detect gaps.
+- **A7. Order comes from Kafka offsets within a key** (given A1). When `customerSequence` is present, it verifies that order (§7.4).
+- **A8. Template versions.** The adapter keeps a template catalog cache, refreshed every 5 minutes and on a miss, that resolves `templateId` to its active version, channel and placeholders. If the event carries the optional `templateversion` extension, validation uses exactly that version. Otherwise it uses the version active at validation time. The resolved version is recorded in the ledger and in the result, so a REPLACE or RETRY is auditable against the version actually used.
 
 ## 7. Design
 
 ### 7.1 Flow (consume → validate/transform → throttle → deliver → publish result)
 
 1. **Consume.** The consumer group reads `crm.contact-events.v1` (48 partitions, keyed by customerId). Auto-commit is off.
-2. **Dedup.** The adapter looks up `eventId` in the delivery ledger. If it is already terminal, it re-publishes the stored result (same `resultId`) and marks the event done. If the stored payload hash differs, it raises `DUPLICATE_CONFLICT` and alerts.
-3. **Parked check.** If the customer is parked, the event is appended to the parked store (status `HELD`), a `PARKED` result is published, and the event is marked done.
-4. **Validate.** Checks the schema (registry), required fields, the channel enum, that the template exists and is active for the channel, that the parameters match the template placeholders, and size limits. Consent is checked last. A consent status other than `GRANTED` produces terminal `SUPPRESSED_NO_CONSENT`, with no provider call and no parking, because withheld consent is a valid business outcome and not a poison event.
+2. **Dedup.** The adapter looks up `eventId` in the delivery ledger. If it is already terminal, nothing is re-sent, because its result is already durable in the outbox (step 8), and the event is marked done. If the stored payload hash differs, it raises `DUPLICATE_CONFLICT` and alerts.
+3. **Parked check.** If the customer is parked, then in one transaction the event is appended to the parked store (status `HELD`) and a `PARKED` result is written to the outbox. The event is then marked done.
+4. **Validate.** Checks the schema (registry), required fields, the channel enum, the template (resolved per A8: it exists and is active for the channel), that the parameters match that version's placeholders, and size limits. A template miss triggers one catalog refresh before `TEMPLATE_UNKNOWN` is declared. Consent is checked last. A consent status other than `GRANTED` produces terminal `SUPPRESSED_NO_CONSENT`, with no provider call and no parking, because withheld consent is a valid business outcome and not a poison event.
 5. **Transform.** Maps to the provider request, redacting nothing on the wire but redacting everything in logs.
 6. **Throttle.** Takes a token from the tenant's bucket (Redis, 90 rps with burst 10, giving 10% headroom). Every HTTP attempt, retries included, costs a token. The circuit breaker is checked first.
-7. **Deliver.** POSTs to the provider with `Idempotency-Key: eventId`, timeout 5 s, and `traceparent`.
-8. **Record.** Updates the ledger with a conditional status transition, then publishes a result to `contact.delivery-results.v1`, keyed by customerId and sent with an idempotent producer.
-9. **Commit.** Commits the partition's offset at its **low watermark**: the highest offset with every earlier offset done (terminal, parked, or a dedup hit).
+7. **Deliver.** First comes a **fenced** ledger transition to `IN_FLIGHT` (conditional on the partition lease epoch, §7.2); a pod that has lost its lease can't dispatch. Then it POSTs to the provider with `Idempotency-Key: eventId`, a 5 s timeout, and `traceparent`.
+8. **Record (transactional outbox).** One Aurora transaction, fenced by the epoch, updates the ledger (`IN_FLIGHT → DELIVERED`, `version + 1`) and inserts the result row into `outbox`, plus a DLQ row when applicable. The **outbox publisher** then publishes it to `contact.delivery-results.v1` or `contact.events.dlq.v1`, keyed by customerId, with an idempotent producer and `acks=all`, and marks the row published.
+9. **Commit.** Commits the partition's offset at its **low watermark**: the highest offset with every earlier offset done. "Done" means the event's outcome is committed in Aurora (terminal, parked, or a dedup hit). It doesn't wait for the Kafka publish, because the outbox guarantees that.
+
+**Outbox publisher.** The partition owner publishes its own partitions' outbox rows in `outbox_id` order, so the results for one customer come out in transition order. A crash before publishing leaves the row unpublished, and the next owner publishes it. A crash after publishing but before marking it published produces a duplicate, which consumers dedup by `resultId`. Published rows are deleted after 24 h. Size is bounded by the provider rate: at most about 90 rows/s per tenant, normally drained in under a second. `outbox_oldest_unpublished_age` is alerted on (§10).
 
 ### 7.2 Partitioning and concurrency
 
@@ -89,28 +105,40 @@ AWS, chosen as the cloud:
 - Inside a pod, each partition is split into **per-customer lanes**: at most one in-flight event per customer, with parallelism across customers. The idea is the same as Confluent Parallel Consumer's key-ordered mode.
 - Throughput is set by the provider, not the consumers. Needed in-flight requests ≈ rate × latency (90 × 2 s p99 ≈ 180), so the per-pod in-flight cap is about 64.
 - **Tenant isolation:** each provider tenant has its own consumer group (`contact-adapter.<tenantId>`), which reads every partition and marks other tenants' events done without processing them. Pausing for back-pressure is therefore per tenant. This is the only way to isolate tenants without changing the CRM's partition key, which is out of scope.
-- **Bounded buffering:** each partition holds at most 5,000 uncommitted, buffered records. When a partition is full, it is `pause()`d, and the backlog stays in Kafka. Inside a tenant group, a full partition only happens when the tenant as a whole can't send (rate limit or circuit), and then every customer of that tenant is waiting anyway.
+- **Bounded buffering:** each partition holds at most 5,000 uncommitted, buffered records. A partition has exactly one owner pod within a tenant group, so the limit is per partition per tenant group: worst case 48 × 5,000 = 240k records in memory across the group. When a partition is full, it is `pause()`d, and the backlog stays in Kafka. Inside a tenant group, a full partition only happens when the tenant as a whole can't send (rate limit or circuit), and then every customer of that tenant is waiting anyway.
 - **Hot customer during retry:** each customer may have at most 100 buffered events behind an in-lane retry. A customer that exceeds this is **spilled to the parked store** (reason `RETRY_IN_PROGRESS`, auto-released once the retry succeeds), so it can't fill the partition buffer and stall its neighbours. Spilling only happens while the tenant's circuit is closed. While it is open, nothing spills (§7.3).
-- **Rebalance safety (fencing):** the `partition_lease(tenant_id, partition, epoch)` table holds an epoch per partition. On assignment, the new owner increments the epoch and only then loads that partition's parked customers. Every parking or draining transaction includes `UPDATE partition_lease … WHERE epoch = :myEpoch` and rolls back if the epoch has moved on. A zombie old owner therefore can't park C123/E2 after the new owner has loaded state. Its transaction fails, the offset stays uncommitted, and the new owner re-reads and parks E2 itself, so E3 never overtakes E2. Conditional ledger transitions (version column) and the provider idempotency key cover the remaining in-flight double-send window.
+- **Rebalance protocol.** A DB lease alone can't stop an HTTP request that is already running, so ordering across a change of owner rests on four rules together.
+  1. **Cooperative hand-off.** Partitions are assigned with the `CooperativeStickyAssignor`, so only moved partitions are revoked. In `onPartitionsRevoked`, the old owner (a) stops dispatching new requests for that partition, (b) waits for its in-flight requests to finish, bounded by the 5 s HTTP timeout plus 1 s, (c) commits their outcomes and the low watermark, and (d) releases its lease (`owner = NULL`). Only then does the revoke callback return and the new owner start.
+  2. **Fencing epochs on every state change.** The `partition_lease(tenant_id, partition, epoch, owner, heartbeat_at)` table holds the lease. On assignment, the new owner increments the epoch and only then loads that partition's parked customers and in-flight events. Every state transition carries `… AND epoch = :myEpoch` and rolls back if the epoch has moved on. That covers `→ IN_FLIGHT` (dispatch is impossible without it), the outcome write, parking, draining and outbox inserts. A zombie old owner therefore can't park C123/E2, or start a new dispatch, after the new owner has loaded state.
+  3. **Reconcile before advancing.** Some requests were in flight when the old owner died or timed out without a clean revoke; these are ledger rows that are still `IN_FLIGHT`. Before dispatching any later event for that customer, the new owner **re-sends that same event with the same `Idempotency-Key`**. The provider returns the original outcome, or processes it once if it never arrived. Consider a zombie's delayed E1 still on the wire: the new owner confirms E1 before it ever sends E2, and the delayed E1 copy is deduplicated by the provider. Provider *acceptance* order therefore stays E1 → E2.
+  4. **Self-fencing pods.** A pod that can't renew its lease heartbeat within 10 s (the Kafka `session.timeout.ms` is 15 s) stops all dispatching straight away. Combined with the 5 s HTTP timeout, the longest zombie window is shorter than the time the new owner needs to be assigned.
+  - **The guarantee and its limits:** per-customer order of acceptance at the provider holds under A3, an idempotency key retained for 24 h or more. If the provider exposes a sequence or fencing token, we also send `customerSequence`, so the destination enforces order too. Without either, a zombie window of a few seconds could reorder two events for one customer. This is stated as the residual risk.
 
 ### 7.3 Failure classification and handling
 
 | Class | Examples | Handling |
 |---|---|---|
-| Permanent, event-level | Schema invalid, unknown template, missing parameter, provider 400/404/422 | No retry. **Park the customer** with that event blocking. Publish `REJECTED` for that event and send a copy to the DLQ for audit. |
+| Permanent, event-level | Schema invalid, unknown template, missing parameter, sequence regression, provider 400/404/422 | No retry. **Park the customer** with that event blocking. Write a non-terminal `REJECTED` result and a DLQ audit copy to the outbox in the same transaction. |
 | Business outcome | Consent not GRANTED | Terminal `SUPPRESSED_NO_CONSENT`. Customer not parked. |
 | Transient, event-level | Timeout, single 5xx, 409 conflict | Retry in the lane with exponential back-off and full jitter (1 s, 2 s, 4 s … capped at 60 s), up to 8 attempts or 10 minutes. Then park the customer with reason `RETRY_EXHAUSTED`, which the parked scheduler retries automatically every 5 minutes. |
 | Provider throttling | 429 | Honour `Retry-After`. The tenant's bucket drops its rate multiplicatively (×0.5) and recovers additively. No attempt is consumed. |
 | Provider outage | 5xx, timeouts, connection errors on more than 50% of at least 20 calls in 30 s | **Circuit OPEN** for the tenant. Lanes for that tenant wait, and once buffers fill the partitions pause. One half-open probe runs every 30 s. Nothing is parked or dead-lettered, and the outage backlog stays in Kafka. On close, the token bucket ramps delivery back up. |
 
+**What counts as an attempt:** the 8-attempt limit counts only the event's own transient failures: timeouts, 5xx and 409. **HTTP 429 never counts**, because it is tenant-level throttling, not a fault of the event. Each 429 still costs a token. If 429s persist for more than 5 minutes, an alert fires (§10).
+
 **Retry budget clock:** an event's attempt count and its 10-minute window only advance while the tenant's circuit is CLOSED and the failure is the event's own. Time spent waiting on an open circuit, on `Retry-After`, or on the token bucket is frozen and doesn't count. A 30-minute outage therefore never parks a customer or sends anything to the DLQ, and the outage backlog stays in Kafka.
 
 ### 7.4 Deduplication and idempotency
 
-- **`delivery_ledger`** (PK `event_id`): `customer_id, tenant_id, payload_sha256, status, attempts, provider_message_id, last_error_code, partition, offset, version, created_at, updated_at`. Status moves `RECEIVED → IN_FLIGHT → DELIVERED | REJECTED | SUPPRESSED | PARKED | SKIPPED`, and each change is a conditional `UPDATE … WHERE version = ?`.
-- **A crash after the provider returns 2xx but before the ledger update** means redelivery finds the ledger at `IN_FLIGHT`, the request is resent with the same Idempotency-Key, and the provider dedups it (A3).
-- **A crash after the ledger update but before the result is published** means redelivery finds a terminal ledger entry, and the same result is republished. `resultId = UUIDv5(eventId + ":" + status)`, so downstream consumers dedup it.
-- **`customer_state`** (`customer_id, last_delivered_seq`): when `customerSequence` is present, an event at or below the last delivered sequence is treated as a stale duplicate.
+- **`delivery_ledger`** (PK `event_id`): `customer_id, tenant_id, payload_sha256, template_version, status, attempts, provider_message_id, last_error_code, partition, offset, version, created_at, updated_at`. Statuses: `RECEIVED → IN_FLIGHT → DELIVERED | SUPPRESSED_NO_CONSENT | REJECTED | PARKED | SKIPPED`. `REJECTED` and `PARKED` may later move on to `IN_FLIGHT` (on release) or to `SKIPPED`. Each change is a conditional, epoch-fenced `UPDATE … WHERE version = :v`, and `version` goes up by 1 on every transition.
+- **Transition sequence and result identity.** Each transition of an event writes one result, carrying `transitionSeq` equal to the new ledger `version`, with `resultId = UUIDv5(namespace, eventId + ":" + transitionSeq)`. The same event can produce several results (for example REJECTED, then later DELIVERED). Each has a distinct, deterministic ID, and a republished duplicate of the same transition has the same ID. Consumers keep the result with the **highest `transitionSeq` per `eventId`** as current.
+- **A crash after the provider returns 2xx but before the ledger and outbox transaction** means the ledger is still at `IN_FLIGHT`. The new or restarted owner reconciles by re-sending with the same `Idempotency-Key` (§7.2, rule 3), and the provider returns the original outcome (A3).
+- **A crash after that transaction commits:** the result is already in the outbox and will be published. Redelivery of the input event finds a ledger state that is terminal or parked, and does nothing. **No gap between Aurora and Kafka remains, for results or for the DLQ.**
+- **`customer_state`** (`customer_id, last_accepted_seq`) is used when `customersequence` is present:
+  - An event at or below `last_accepted_seq` with a **known** eventId is a duplicate and is dropped.
+  - One with an **unknown** eventId is a source-order regression. It becomes `REJECTED / SEQUENCE_REGRESSION`, and the customer is parked for an operator.
+  - A jump of more than 1 is logged and counted as `sequence_gap_total`. It is not blocking, because the CRM may legitimately filter events.
+  - Replayed events keep their original sequence and skip the regression check (§7.7).
 
 ### 7.5 Parked store (poison isolation, bounded)
 
@@ -125,16 +153,27 @@ AWS, chosen as the cloud:
 ### 7.6 Mandatory scenario: C123 / E1 ✓, E2 ✗ validation, E3 + 20,000 others waiting
 
 1. E1 is validated, throttled and delivered. The ledger records `DELIVERED` and a result is published.
-2. E2 fails validation (e.g. `TEMPLATE_PARAM_MISSING`). The failure is permanent, so there is no retry loop. In one DB transaction, fenced by the partition lease epoch (§7.2): the ledger is set to `REJECTED`, `parked_customer(C123, blocking=E2)` is inserted, and E2 is stored in `parked_event`. Then E2 goes to the DLQ topic with error headers, a `REJECTED` result is published with `parked=true`, and the offset becomes done.
-3. E3 for C123 arrives. The lane sees C123 is parked, holds E3 in `parked_event`, publishes a `PARKED` result with `blockedByEventId=E2`, and marks the offset done. **E3 is never sent ahead of E2.**
+2. E2 fails validation (e.g. `TEMPLATE_PARAM_MISSING`). The failure is permanent, so there is no retry loop. In one DB transaction, fenced by the partition lease epoch (§7.2):
+   - the ledger is set to `REJECTED`;
+   - `parked_customer(C123, blocking=E2)` is inserted;
+   - E2 is stored in `parked_event`;
+   - two **outbox** rows are added: a `REJECTED` result (`terminal=false`, `parked=true`) and a DLQ audit copy with error headers.
+
+   The offset becomes done, and the outbox publisher emits both rows.
+3. E3 for C123 arrives. The lane sees C123 is parked. In one transaction it holds E3 in `parked_event` and writes a `PARKED` result (`terminal=false`, `blockedByEventId=E2`) to the outbox. It then marks the offset done. **E3 is never sent ahead of E2.**
 4. The 20,000 events for other customers flow through their own lanes. The partition's low watermark keeps advancing, because the C123 events count as done once they are durably parked. They are limited only by the provider rate (about 220 s at 90 rps).
-5. Alerts fire on `parked_customers > 0` and `oldest_parked_age > 15 min`. The operator inspects (redacted view) and chooses: **RETRY** (re-validate after a config or template fix), **REPLACE** (send a corrected E2′ in E2's position, audited, which needs a second approver), or **SKIP** (mark E2 terminal `SKIPPED`, audited, which also needs a second approver).
-6. The release then drains E2 (or E2′) followed by E3 in order. C123 is unparked and new C123 events flow live again.
+5. Alerts fire on `parked_customers > 0` and `oldest_parked_age > 15 min`. If C123 is still blocked after 4 hours, a `customer_blocked_duration` escalation fires. The operator inspects (redacted view) and chooses: **RETRY** (re-validate after a config or template fix), **REPLACE** (send a corrected E2′ in E2's position, audited, which needs a second approver), or **SKIP** (mark E2 terminal `SKIPPED`, audited, which also needs a second approver).
+6. The release then drains E2 (or E2′) followed by E3 in order. Each transition writes a new result with a higher `transitionSeq`; for example, E2 goes REJECTED (seq 2), then DELIVERED (seq 4). C123 is unparked and new C123 events flow live again.
 
 ### 7.7 Replay controls
 
 - **Parked actions** (RETRY, REPLACE, SKIP) go through the operator API (§7.8) and are audited.
-- **DLQ re-drive** feeds events from the DLQ topic back in through the parked mechanism, so they stay in order.
+- **DLQ re-drive.** The DLQ topic is an **audit and inspection copy only**. Nothing ever consumes it into the provider. The authoritative copy of a dead-lettered event is its `parked_event` row, and re-drive means an operator RETRY or REPLACE on that parked customer. Re-drive therefore always passes through the owner's ordered drain and can't bypass customer ordering. A DLQ record whose ledger state is already terminal is ignored by re-drive.
+- **Interaction with existing state and sequences:**
+  - A replay never creates a new eventId.
+  - Each replayed transition increments the ledger `version`, so it produces a new `transitionSeq` and `resultId`.
+  - Replayed events keep their original `customersequence` and are exempt from the regression check. `last_accepted_seq` only moves forward.
+  - `results-only` replay doesn't change the ledger: it re-emits the current result as it stands, with the same `resultId`.
 - **Time-range replay** runs a separate consumer group on the input topic from a timestamp or offset range, with a filter by customer, tenant or event IDs. It has two modes. `results-only` republishes stored results from the ledger without calling the provider. `redeliver` sends to the provider again, ignoring ledger dedup for the selected events, and needs a second approver plus a mandatory dry run that shows counts. A redelivery uses `Idempotency-Key = eventId + ":" + replayId`, because otherwise the provider would dedup it and silently do nothing. The replay job **never calls the provider itself**. It parks each affected customer (`reason = REPLAY`), inserts the selected events into `parked_event` ahead of that customer's held events, and requests release. The partition owner then drains them under the lease epoch (§7.2), so there is a single sender per customer and no interleaving with live traffic. Replay drains are capped at 20% of the tenant's tokens so live traffic is never starved.
 - Every replay produces audit records: actor, reason, scope, counts and timestamps.
 
@@ -155,7 +194,7 @@ Errors: `404 CUSTOMER_NOT_PARKED`, `409 RELEASE_IN_PROGRESS`, `412 VERSION_MISMA
 
 ### 8.1 Input envelope: CloudEvents 1.0, `type = com.crm.contact.requested`, major version 1
 
-Required envelope fields: `specversion`, `id` (eventId, UUID), `source`, `type`, `subject` (customerId), `time`, `datacontenttype`, `dataschema` (registry URI with minor version). Extensions: `tenantid`, `correlationid`, `traceparent`, `customersequence` (optional). `data` fields: `eventId`, `customerId`, `templateId`, `parameters` (map of string to string), `channel` (`SMS | EMAIL | PUSH | WHATSAPP`), `consent { status: GRANTED | DENIED | WITHDRAWN | UNKNOWN, capturedAt }`.
+Required envelope fields: `specversion`, `id` (eventId, UUID), `source`, `type`, `subject` (customerId), `time`, `datacontenttype`, `dataschema` (registry URI with minor version). Extensions: `tenantid`, `correlationid`, `traceparent`, `customersequence` (optional but strongly preferred, A1), and `templateversion` (optional, A8). `data` fields: `eventId`, `customerId`, `templateId`, `parameters` (map of string to string), `channel` (`SMS | EMAIL | PUSH | WHATSAPP`), `consent { status: GRANTED | DENIED | WITHDRAWN | UNKNOWN, capturedAt }`.
 
 **Versioning:**
 - The major version is in `type` and in the topic name (`.v1`).
@@ -165,18 +204,32 @@ Required envelope fields: `specversion`, `id` (eventId, UUID), `source`, `type`,
 
 ### 8.2 Delivery-result event: `type = com.adapter.contact.delivery-result`, v1
 
-Topic `contact.delivery-results.v1`, keyed by customerId. `id` = resultId (deterministic UUIDv5). `data` fields:
-- `resultId`, `eventId`, `customerId`, `tenantId`, `correlationId`
+Topic `contact.delivery-results.v1`, keyed by customerId. `id` = resultId = `UUIDv5(namespace, eventId + ":" + transitionSeq)`. One result is written per ledger transition (§7.4). `data` fields:
+- `resultId`, `eventId`, `transitionSeq`, `customerId`, `tenantId`, `correlationId`
 - `status`: `DELIVERED | SUPPRESSED_NO_CONSENT | REJECTED | PARKED | SKIPPED`
-- `terminal`: boolean
-- `reason { code, category: VALIDATION | CONSENT | PROVIDER_PERMANENT | RETRY_EXHAUSTED | OPERATOR, retryable, detail }`
+- `terminal`: boolean, fixed by status (table below)
+- `parked`: boolean
+- `templateVersion`
+- `reason { code, category: VALIDATION | CONSENT | PROVIDER_PERMANENT | RETRY_EXHAUSTED | SEQUENCE | OPERATOR, retryable, detail }`
 - `blockedByEventId`
 - `provider { messageId, httpStatus }`
 - `attempts`, `firstAttemptAt`, `completedAt`
 - `source { topic, partition, offset }`
 - `adapterVersion`
 
-**Error codes:** `SCHEMA_INVALID`, `UNSUPPORTED_VERSION`, `TEMPLATE_UNKNOWN`, `TEMPLATE_CHANNEL_MISMATCH`, `TEMPLATE_PARAM_MISSING`, `PAYLOAD_TOO_LARGE`, `CONSENT_NOT_GRANTED`, `PROVIDER_REJECTED_4XX`, `RETRY_EXHAUSTED`, `DUPLICATE_CONFLICT`, `SKIPPED_BY_OPERATOR`.
+**Status semantics (binding):**
+
+| Status | Terminal? | Meaning | Can be followed by |
+|---|---|---|---|
+| `DELIVERED` | Yes | The provider accepted the request (2xx) | nothing |
+| `SUPPRESSED_NO_CONSENT` | Yes | Consent was not GRANTED, so the provider wasn't called | nothing |
+| `SKIPPED` | Yes | An operator skipped the event, with an approver | nothing |
+| `REJECTED` | **No** | Failed permanently; the customer is parked and **awaiting correction** | `DELIVERED`, `SUPPRESSED_NO_CONSENT`, `SKIPPED` (after RETRY, REPLACE or SKIP) |
+| `PARKED` | **No** | Held behind a blocking event (`blockedByEventId`) or a spill or replay | `DELIVERED`, `SUPPRESSED_NO_CONSENT`, `REJECTED`, `SKIPPED` |
+
+Every event eventually reaches exactly one terminal status. Consumers treat the highest `transitionSeq` per `eventId` as current.
+
+**Error codes:** `SCHEMA_INVALID`, `UNSUPPORTED_VERSION`, `TEMPLATE_UNKNOWN`, `TEMPLATE_CHANNEL_MISMATCH`, `TEMPLATE_PARAM_MISSING`, `PAYLOAD_TOO_LARGE`, `CONSENT_NOT_GRANTED`, `PROVIDER_REJECTED_4XX`, `RETRY_EXHAUSTED`, `SEQUENCE_REGRESSION`, `DUPLICATE_CONFLICT`, `SKIPPED_BY_OPERATOR` (12 codes).
 
 The final deliverable shows sample JSON for E1 (`DELIVERED`), E2 (`REJECTED`, parked) and E3 (`PARKED`, blocked by E2).
 
@@ -204,7 +257,13 @@ The final deliverable shows sample JSON for E1 (`DELIVERED`), E2 (`REJECTED`, pa
 - **Invalid-event signals.**
   - `validation_failures_total{code}`.
   - `parked_customers`, `parked_events`, `oldest_parked_age_seconds`.
+  - `customer_blocked_duration_seconds`, the maximum over parked customers. The customer ID goes in logs and the parked API, not as a metric label, to limit cardinality.
   - `dlq_events_total`.
+  - `sequence_gap_total`.
+- **Pipeline health.**
+  - `outbox_unpublished_rows`, `outbox_oldest_unpublished_age_seconds`.
+  - `lease_fencing_rejections_total`.
+  - `inflight_reconciliations_total`.
 
 **Diagnosis matrix**
 
@@ -222,6 +281,30 @@ The final deliverable shows sample JSON for E1 (`DELIVERED`), E2 (`REJECTED`, pa
 - Warn when the parked store passes 80% of its cap.
 - Warn on a DLQ spike.
 - Page on `DUPLICATE_CONFLICT`.
+- Warn when 429s have persisted for more than 5 minutes.
+- **Long-blocked customer:** warn when a customer has been blocked for more than 1 hour (`customer_blocked_duration_seconds > 3600`), and escalate to the service owner after 4 hours.
+- Page when `outbox_oldest_unpublished_age_seconds` exceeds 60.
+- Warn when `lease_fencing_rejections_total` is greater than 0 outside a deployment window.
+- Warn on any `SEQUENCE_REGRESSION`.
+
+## 10a. Review-driven decisions (2026-12-08)
+
+Five issues came out of review, and each now has a decision:
+1. **Rebalance ordering against in-flight HTTP:** a cooperative hand-off, epoch fencing on every transition, reconciling `IN_FLIGHT` before advancing, and self-fencing pods (§7.2). The residual limit is stated in A3.
+2. **Consistency between Aurora and Kafka:** a transactional outbox for both results and the DLQ (§7.1).
+3. **One consumer group per tenant:** kept, with at most 10 tenants and the cost stated. The tenant router is the documented evolution path (A2).
+4. **Result semantics:** `REJECTED` and `PARKED` are non-terminal, with a binding status table. `resultId` is derived from `transitionSeq` (§8.2).
+5. **Source ordering:** A1 is extended to cover business order, producer idempotence, and a preferred `customersequence` with regression and gap handling (§7.4).
+
+The smaller improvements are covered as follows:
+- 429s don't count as attempts (§7.3).
+- The idempotency key is retained for at least 24 h (A3).
+- Replay's effect on state and sequences is defined (§7.7).
+- DLQ re-drive is defined, with the DLQ as an audit copy only (§7.7).
+- Tenants are capped at 10 (A2).
+- The buffer limit is 5,000 per partition per tenant group (§7.2).
+- Template versions are resolved per A8.
+- A long-blocked customer triggers an alert (§10).
 
 ## 11. Deliverables and repo
 
