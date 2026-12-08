@@ -39,7 +39,9 @@
       "outbox",
       "epoch",
       "IN_FLIGHT",
-      "transitionSeq"
+      "transitionSeq",
+      "transitionSeq 3",
+      "UUIDv5(E1:3)"
     ]
   },
   "docs/03-sequence-poison.md": {
@@ -64,7 +66,10 @@
       "outbox",
       "terminal=false",
       "transitionSeq",
-      "customer_blocked_duration"
+      "customer_blocked_duration",
+      "transitionSeq 3",
+      "eventId:releaseId",
+      "/v1/tenants/tenant-retail-uk/parked/C123"
     ]
   },
   "docs/04-contracts.md": {
@@ -95,7 +100,13 @@
       "delivery_ledger",
       "parked_event",
       "partition_lease",
-      "operator_audit"
+      "operator_audit",
+      "eventId:releaseId",
+      "/v1/tenants/{tenantId}/parked",
+      "parked:retry",
+      "HELD_BEHIND_BLOCKER",
+      "tenant-scoped",
+      "13 codes"
     ]
   },
   "docs/05-explanation.md": {
@@ -121,14 +132,19 @@
       "reconcile",
       "CooperativeSticky",
       "A8",
-      "residual"
+      "residual",
+      "900 rps",
+      "eventId:releaseId",
+      "24 h after publish",
+      "bulk"
     ]
   },
   "docs/06-design-question-map.md": {
     "mermaid": 0,
     "mustContain": [
       "C123",
-      "Back-pressure design"
+      "Back-pressure design",
+      "900 rps"
     ]
   }
 }

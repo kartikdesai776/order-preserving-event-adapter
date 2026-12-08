@@ -44,6 +44,9 @@ function checkFile(file, req) {
       for (const r of results(parsed)) {
         if (!STATUS_ENUM.includes(r.status)) fail(file, `json block ${i + 1} has status "${r.status}" outside the enum`);
         for (const k of RESULT_FIELDS) if (!(k in r)) fail(file, `json block ${i + 1} result missing "${k}"`);
+        // ledger versions: RECEIVED=1, so a reportable status is >= 2; DELIVERED needs IN_FLIGHT first, so >= 3
+        const minSeq = r.status === 'DELIVERED' ? 3 : 2;
+        if (typeof r.transitionSeq === 'number' && r.transitionSeq < minSeq) fail(file, `json block ${i + 1}: ${r.status} needs transitionSeq >= ${minSeq} (found ${r.transitionSeq})`);
         if (r.status in TERMINAL && 'terminal' in r && r.terminal !== TERMINAL[r.status]) fail(file, `json block ${i + 1}: status ${r.status} must have terminal=${TERMINAL[r.status]}`);
       }
     }
