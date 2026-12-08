@@ -97,5 +97,31 @@
       "partition_lease",
       "operator_audit"
     ]
+  },
+  "docs/05-explanation.md": {
+    "mermaid": 0,
+    "mustContain": [
+      "## Ordering",
+      "## Scaling",
+      "## Recovery",
+      "## Assumptions",
+      "90 rps",
+      "48 partitions",
+      "low watermark",
+      "epoch",
+      "circuit",
+      "frozen",
+      "Idempotency-Key",
+      "C123",
+      "backlog / (90 − tenant inflow)",
+      "uncontrolled queue",
+      "Security",
+      "Observability",
+      "outbox",
+      "reconcile",
+      "CooperativeSticky",
+      "A8",
+      "residual"
+    ]
   }
 }
