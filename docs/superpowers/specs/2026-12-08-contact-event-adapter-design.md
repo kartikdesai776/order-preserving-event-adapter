@@ -72,11 +72,19 @@ AWS, chosen as the cloud:
 
 **Tenant count is assumed small and bounded: at most 10.**
 - **Cost:** each group re-reads the full stream. At 10 tenants that is 10 × 1,000/s × about 1 KB, roughly 10 MB/s of extra MSK egress, plus 10 consumer groups to operate. That is acceptable at this scale.
-- **Above 10 tenants, or if the re-read cost matters:** the evolution path is a stateless **tenant router**, `crm.contact-events.v1` → `contact.events.<tenantId>.v1`. Each tenant topic stays keyed by customerId, so per-customer order is preserved, because the router reads each source partition in order and produces with the same key and an idempotent producer. This adds one hop and one component, so it isn't built until the tenant count needs it. **Capacity consequence:** one tenant can never be served faster than 100 rps (90 rps working rate). The 1,000/s peak and the 3,000/s burst are therefore absorbed as Kafka lag and drained at `backlog / (90 − tenant inflow)`. For example, a 2-minute 3,000/s burst on one tenant is about 360k events, which takes about 67 min to drain if the tenant's other traffic is near zero. The design holds only if each tenant's **long-run average inflow is below 90/s**. If a tenant sustains more than that, no adapter design can keep up. It needs a higher provider quota, which is outside scope. We state this rather than hide it, and lag-time alerts (§10) catch it before Kafka retention (A5) is at risk. That keeps the broker a *bounded, monitored* buffer, not an uncontrolled queue.
-- **A3. The provider accepts an idempotency key** (`Idempotency-Key: <eventId>`) **and keeps it for at least 24 hours.** A retry with the same key returns the original outcome and is not processed again. The ordering guarantee across a rebalance (§7.2) and the exactly-once effect both rest on this.
-  - **If the provider has no idempotency keys:** a timeout after the provider accepted a request can produce a duplicate. A rare zombie-owner window can also produce out-of-order acceptance. The guarantee weakens to at-least-once delivery, with ordering kept except in that window.
-  - **If the provider supports a per-recipient sequence or fencing token:** we send `customerSequence` as that token, so the provider itself rejects out-of-order requests. That is the strongest guarantee available, and we use it whenever it exists.
-  - These limits are stated, not hidden.
+- **Above 10 tenants, or if the re-read cost matters:** the evolution path is a stateless **tenant router**, `crm.contact-events.v1` → `contact.events.<tenantId>.v1`. Each tenant topic stays keyed by customerId, so per-customer order is preserved, because the router reads each source partition in order and produces with the same key and an idempotent producer. This adds one hop and one component, so it isn't built until the tenant count needs it. **Capacity consequence:** one tenant can never be served faster than 100 rps (90 rps working rate). The 1,000/s peak and the 3,000/s burst are therefore absorbed as Kafka lag and drained at `backlog / (90 − tenant inflow)`. For example, a 2-minute 3,000/s burst on one tenant is about 360k events, which takes about 67 min to drain if the tenant's other traffic is near zero. The 1,000/s figure is a **temporary peak**. The aggregate ceiling is 10 tenants × 90 rps = **900 rps**, so the design holds only if **sustained aggregate demand stays below 900 events/s and each tenant's sustained inflow stays below 90/s**. If a tenant sustains more than that, no adapter design can keep up. It needs a higher provider quota, which is outside scope. We state this rather than hide it, and lag-time alerts (§10) catch it before Kafka retention (A5) is at risk. That keeps the broker a *bounded, monitored* buffer, not an uncontrolled queue.
+- **A3. Provider contract required for the ordering and no-duplicate guarantees.** The adapter can't stop a request that is already executing inside the provider: a client timeout bounds only how long the adapter waits, not how long the provider keeps processing. Ordering at the provider can therefore only be proven if the provider has these properties.
+  - **P1. Idempotency-key retention.** The provider keeps `Idempotency-Key` for at least 24 h. A repeated key returns the original outcome and is never processed a second time.
+  - **P2. Concurrent-key safety.** A second request with a key whose first request is still executing is either held until the first finishes, or answered with a distinguishable "in progress" response (assumed to be `409` with code `IDEMPOTENCY_IN_PROGRESS`). It is never processed in parallel.
+  - **P3. Acceptance defines order.** A 2xx means the message has been accepted into the provider's per-recipient processing order, and the provider dispatches each recipient's messages in acceptance order.
+  - **P4 (optional, preferred). Ordering token.** The provider accepts a per-recipient monotonic `sequence` and rejects anything at or below the last accepted value.
+
+  **What is guaranteed:**
+  - **With P1–P3:** each customer's events are accepted in order and at most once, including across an unclean rebalance (§7.2, rule 3).
+  - **With P4 as well:** the provider enforces order itself, which is the strongest form.
+  - **If the provider has P1 but not P2:** a reconcile can race the original request inside the provider. Duplicate or out-of-order acceptance is then possible during an unclean rebalance; it is bounded to a single event per affected customer and must be accepted as a residual risk.
+  - **Without P1:** delivery is at-least-once, and ordering holds except across an unclean rebalance.
+  - No unconditional guarantee is claimed.
 - **A4. The provider resolves the recipient address from `customerId`, or the address is in `parameters`.** The brief's payload has no address field, and we add none.
 - **A5. Kafka retention of at least 7 days** on the input topic. That comfortably covers a 30-minute outage (about 1.8M events, roughly 2 GB at about 1 KB each) plus a drain window.
 - **A6. A "delivered" result means the provider accepted the request** (2xx). Handset or inbox delivery receipts are out of scope.
@@ -97,7 +105,13 @@ AWS, chosen as the cloud:
 8. **Record (transactional outbox).** One Aurora transaction, fenced by the epoch, updates the ledger (`IN_FLIGHT → DELIVERED`, `version + 1`) and inserts the result row into `outbox`, plus a DLQ row when applicable. The **outbox publisher** then publishes it to `contact.delivery-results.v1` or `contact.events.dlq.v1`, keyed by customerId, with an idempotent producer and `acks=all`, and marks the row published.
 9. **Commit.** Commits the partition's offset at its **low watermark**: the highest offset with every earlier offset done. "Done" means the event's outcome is committed in Aurora (terminal, parked, or a dedup hit). It doesn't wait for the Kafka publish, because the outbox guarantees that.
 
-**Outbox publisher.** The partition owner publishes its own partitions' outbox rows in `outbox_id` order, so the results for one customer come out in transition order. A crash before publishing leaves the row unpublished, and the next owner publishes it. A crash after publishing but before marking it published produces a duplicate, which consumers dedup by `resultId`. Published rows are deleted after 24 h. Size is bounded by the provider rate: at most about 90 rows/s per tenant, normally drained in under a second. `outbox_oldest_unpublished_age` is alerted on (§10).
+**Outbox publisher.** The partition owner publishes its own partitions' outbox rows in `outbox_id` order, so the results for one customer come out in transition order. A crash before publishing leaves the row unpublished, and the next owner publishes it. A crash after publishing but before marking it published produces a duplicate, which consumers dedup by `resultId`. **Outbox capacity.** Kafka publication can fail on its own, independently of provider delivery, so the outbox needs an explicit bound.
+- **Growth:** at most one row per processed event plus one per DLQ copy. That is at most about 90 rows/s per tenant, and about 2 KB per row.
+- **Cap:** 250,000 **unpublished** rows per tenant, about 46 minutes of full-rate production and about 500 MB. Across 10 tenants that is at most about 5 GB, sized into Aurora storage.
+- **Maximum unpublished age:** the target is under 5 s. Warn at an oldest row over 60 s, and page at over 5 minutes or at 50% of the cap.
+- **Back-pressure:** at 80% of the cap, the tenant's consumer group stops taking new events. It pauses partitions and stops dispatching, so no new rows are created. Lanes already in flight finish and record their outcome. The backlog stays in Kafka, and the group resumes below 60%.
+- **Never discarded:** unpublished rows are never deleted or dropped. The ledger stays the system of record for every outcome, and `results-only` replay can re-emit any result.
+- **Cleanup:** published rows are deleted in batches of at most 10,000, **within 15 minutes of publication**. The published set is therefore at most about 81,000 rows per tenant.
 
 ### 7.2 Partitioning and concurrency
 
@@ -110,9 +124,14 @@ AWS, chosen as the cloud:
 - **Rebalance protocol.** A DB lease alone can't stop an HTTP request that is already running, so ordering across a change of owner rests on four rules together.
   1. **Cooperative hand-off.** Partitions are assigned with the `CooperativeStickyAssignor`, so only moved partitions are revoked. In `onPartitionsRevoked`, the old owner (a) stops dispatching new requests for that partition, (b) waits for its in-flight requests to finish, bounded by the 5 s HTTP timeout plus 1 s, (c) commits their outcomes and the low watermark, and (d) releases its lease (`owner = NULL`). Only then does the revoke callback return and the new owner start.
   2. **Fencing epochs on every state change.** The `partition_lease(tenant_id, partition, epoch, owner, heartbeat_at)` table holds the lease. On assignment, the new owner increments the epoch and only then loads that partition's parked customers and in-flight events. Every state transition carries `… AND epoch = :myEpoch` and rolls back if the epoch has moved on. That covers `→ IN_FLIGHT` (dispatch is impossible without it), the outcome write, parking, draining and outbox inserts. A zombie old owner therefore can't park C123/E2, or start a new dispatch, after the new owner has loaded state.
-  3. **Reconcile before advancing.** Some requests were in flight when the old owner died or timed out without a clean revoke; these are ledger rows that are still `IN_FLIGHT`. Before dispatching any later event for that customer, the new owner **re-sends that same event with the same `Idempotency-Key`**. The provider returns the original outcome, or processes it once if it never arrived. Consider a zombie's delayed E1 still on the wire: the new owner confirms E1 before it ever sends E2, and the delayed E1 copy is deduplicated by the provider. Provider *acceptance* order therefore stays E1 → E2.
+  3. **Reconcile to a final outcome before advancing.** Some requests were in flight when the old owner died or timed out without a clean revoke; these are ledger rows that are still `IN_FLIGHT`. For each one, the new owner re-sends **the same event, with the same `Idempotency-Key` and the same `dispatchSeq`**. It does **not** dispatch that customer's next event until it holds a **final** outcome for that event: a 2xx, or a definitive 4xx.
+     - A `409 IDEMPOTENCY_IN_PROGRESS` reply means Pod A's original E1 is still executing in the provider. The new owner waits and re-polls with the same key (back-off 1 s up to 10 s; this doesn't count as an attempt).
+     - A timeout or 5xx is retried the same way.
+
+     The race in which Pod A sends E1, loses ownership, and Pod B moves on to E2 while E1 is still executing is resolved by **P2**: Pod B can't get a final answer for E1 until the provider has finished E1. So E2 is only sent after E1 has been accepted (P3), and acceptance order stays E1 → E2.
+     - `dispatchSeq` is a per-customer counter (`customer_state.next_dispatch_seq`) assigned in the fenced `→ IN_FLIGHT` transaction and stored on the ledger row. It is sent as `sequence` when the provider supports P4.
   4. **Self-fencing pods.** A pod that can't renew its lease heartbeat within 10 s (the Kafka `session.timeout.ms` is 15 s) stops all dispatching straight away. Combined with the 5 s HTTP timeout, the longest zombie window is shorter than the time the new owner needs to be assigned.
-  - **The guarantee and its limits:** per-customer order of acceptance at the provider holds under A3, an idempotency key retained for 24 h or more. If the provider exposes a sequence or fencing token, we also send `customerSequence`, so the destination enforces order too. Without either, a zombie window of a few seconds could reorder two events for one customer. This is stated as the residual risk.
+  - **The guarantee and its limits:** per-customer acceptance order and at-most-once acceptance hold if, and only if, the provider meets P1–P3 (A3). With P4 the provider enforces order itself. Rules 1, 2 and 4 make a reconcile rare: it only happens on a crash or a missed heartbeat, never on a clean rebalance or a deploy. Rule 3 makes it safe. Without P2, the residual risk is one possible duplicate or reorder per affected customer per unclean rebalance. This is stated, not hidden.
 
 ### 7.3 Failure classification and handling
 
@@ -120,21 +139,24 @@ AWS, chosen as the cloud:
 |---|---|---|
 | Permanent, event-level | Schema invalid, unknown template, missing parameter, sequence regression, provider 400/404/422 | No retry. **Park the customer** with that event blocking. Write a non-terminal `REJECTED` result and a DLQ audit copy to the outbox in the same transaction. |
 | Business outcome | Consent not GRANTED | Terminal `SUPPRESSED_NO_CONSENT`. Customer not parked. |
-| Transient, event-level | Timeout, single 5xx, 409 conflict | Retry in the lane with exponential back-off and full jitter (1 s, 2 s, 4 s … capped at 60 s), up to 8 attempts or 10 minutes. Then park the customer with reason `RETRY_EXHAUSTED`. The parked scheduler retries it automatically every 5 minutes with the same `Idempotency-Key`, **for at most 24 h** (the key-retention window, A3). After that it becomes operator-only, because a resend after the key has expired could duplicate. |
+| Transient, event-level | Timeout, connection error, 5xx | Retry in the lane with exponential back-off and full jitter (1 s, 2 s, 4 s … capped at 60 s), up to 8 attempts or 10 minutes. Then park the customer with reason `RETRY_EXHAUSTED`. The parked scheduler retries it automatically every 5 minutes with the same `Idempotency-Key`, **for at most 24 h** (the key-retention window, A3). After that it becomes operator-only, because a resend after the key has expired could duplicate. |
+| Provider 409, classified by the provider's error code (A3) | `IDEMPOTENCY_IN_PROGRESS`: same key, original still executing | **Not a failure.** Wait and re-poll with the same key (1 s up to 10 s back-off; not an attempt). If it is still in progress after 10 minutes, park with `RETRY_EXHAUSTED`: the outcome is unknown, so the same key is kept. |
+| | `IDEMPOTENCY_KEY_REUSED`: same key, different payload | **Permanent, and an adapter defect.** `REJECTED / IDEMPOTENCY_CONFLICT`, park, page. It can't happen in normal operation, because changed payloads always use `eventId:releaseId` (§7.7). |
+| | Any other 409: a genuine business conflict, such as recipient state | **Permanent.** `REJECTED / PROVIDER_REJECTED_4XX`, park for an operator. An **unrecognised** 409 is also treated as permanent, because retrying blindly could break ordering. |
 | Provider throttling | 429 | Honour `Retry-After`. The tenant's bucket drops its rate multiplicatively (×0.5) and recovers additively. No attempt is consumed. |
 | Provider outage | 5xx, timeouts, connection errors on more than 50% of at least 20 calls in 30 s | **Circuit OPEN** for the tenant. Lanes for that tenant wait, and once buffers fill the partitions pause. One half-open probe runs every 30 s. Nothing is parked or dead-lettered, and the outage backlog stays in Kafka. On close, the token bucket ramps delivery back up. |
 
-**What counts as an attempt:** the 8-attempt limit counts only the event's own transient failures: timeouts, 5xx and 409. **HTTP 429 never counts**, because it is tenant-level throttling, not a fault of the event. Each 429 still costs a token. If 429s persist for more than 5 minutes, an alert fires (§10).
+**What counts as an attempt:** the 8-attempt limit counts only the event's own transient failures: timeouts, connection errors and 5xx. **HTTP 429 never counts**, because it is tenant-level throttling, not a fault of the event. Each 429 still costs a token. If 429s persist for more than 5 minutes, an alert fires (§10).
 
 **Retry budget clock:** an event's attempt count and its 10-minute window only advance while the tenant's circuit is CLOSED and the failure is the event's own. Time spent waiting on an open circuit, on `Retry-After`, or on the token bucket is frozen and doesn't count. A 30-minute outage therefore never parks a customer or sends anything to the DLQ, and the outage backlog stays in Kafka.
 
 ### 7.4 Deduplication and idempotency
 
-- **`delivery_ledger`** (PK `event_id`): `customer_id, tenant_id, payload_sha256, template_version, status, attempts, provider_message_id, last_error_code, partition, offset, version, created_at, updated_at`. Statuses: `RECEIVED → IN_FLIGHT → DELIVERED | SUPPRESSED_NO_CONSENT | REJECTED | PARKED | SKIPPED`. `REJECTED` and `PARKED` may later move on to `IN_FLIGHT` (on release) or to `SKIPPED`. Each change is a conditional, epoch-fenced `UPDATE … WHERE version = :v`, and `version` goes up by 1 on every transition. RECEIVED = 1, so a DELIVERED result has transitionSeq ≥ 3.
+- **`delivery_ledger`** (PK `event_id`): `customer_id, tenant_id, payload_sha256, template_version, dispatch_seq, status, attempts, provider_message_id, last_error_code, partition, offset, version, created_at, updated_at`. Statuses: `RECEIVED → IN_FLIGHT → DELIVERED | SUPPRESSED_NO_CONSENT | REJECTED | PARKED | SKIPPED`. `REJECTED` and `PARKED` may later move on to `IN_FLIGHT` (on release) or to `SKIPPED`. Each change is a conditional, epoch-fenced `UPDATE … WHERE version = :v`, and `version` goes up by 1 on every transition. RECEIVED = 1, so a DELIVERED result has transitionSeq ≥ 3.
 - **Transition sequence and result identity.** Each transition of an event writes one result, carrying `transitionSeq` equal to the new ledger `version`, with `resultId = UUIDv5(namespace, eventId + ":" + transitionSeq)`. The same event can produce several results (for example REJECTED, then later DELIVERED). Each has a distinct, deterministic ID, and a republished duplicate of the same transition has the same ID. Consumers keep the result with the **highest `transitionSeq` per `eventId`** as current.
 - **A crash after the provider returns 2xx but before the ledger and outbox transaction** means the ledger is still at `IN_FLIGHT`. The new or restarted owner reconciles by re-sending with the same `Idempotency-Key` (§7.2, rule 3), and the provider returns the original outcome (A3).
 - **A crash after that transaction commits:** the result is already in the outbox and will be published. Redelivery of the input event finds a ledger state that is terminal or parked, and does nothing. **No gap between Aurora and Kafka remains, for results or for the DLQ.**
-- **`customer_state`** (`customer_id, last_accepted_seq`) is used when `customersequence` is present:
+- **`customer_state`** (`customer_id, last_accepted_seq, next_dispatch_seq`) is used when `customersequence` is present:
   - An event at or below `last_accepted_seq` with a **known** eventId is a duplicate and is dropped.
   - One with an **unknown** eventId is a source-order regression. It becomes `REJECTED / SEQUENCE_REGRESSION`, and the customer is parked for an operator.
   - A jump of more than 1 is logged and counted as `sequence_gap_total`. It is not blocking, because the CRM may legitimately filter events.
@@ -161,7 +183,7 @@ AWS, chosen as the cloud:
 
    The offset becomes done, and the outbox publisher emits both rows.
 3. E3 for C123 arrives. The lane sees C123 is parked. In one transaction it holds E3 in `parked_event` and writes a `PARKED` result (`terminal=false`, `blockedByEventId=E2`) to the outbox. It then marks the offset done. **E3 is never sent ahead of E2.**
-4. The 20,000 events for other customers flow through their own lanes. The partition's low watermark keeps advancing, because the C123 events count as done once they are durably parked. They are limited only by the provider rate (about 220 s at 90 rps).
+4. The 20,000 events for other customers flow through their own lanes. The partition's low watermark keeps advancing, because the C123 events count as done once they are durably parked. Reading them from Kafka takes well under a second; their delivery is limited only by the provider rate. **Estimate assumptions:** if all 20,000 belong to C123's tenant, and that tenant has no other traffic, they take about 220 s at 90 rps. If they are spread evenly across 10 tenants, about 22 s. Either way, C123 has no effect on the time.
 5. Alerts fire on `parked_customers > 0` and `oldest_parked_age > 15 min`. If C123 is still blocked after 4 hours, a `customer_blocked_duration` escalation fires. The operator inspects (redacted view) and chooses: **RETRY** (re-validate after a config or template fix), **REPLACE** (send a corrected E2′ in E2's position, audited, which needs a second approver), or **SKIP** (mark E2 terminal `SKIPPED`, audited, which also needs a second approver).
 6. The release then drains E2 (or E2′) followed by E3 in order. Each transition writes a new result with a higher `transitionSeq`; for example, E2 goes REJECTED (seq 2), then DELIVERED (seq 4). C123 is unparked and new C123 events flow live again.
 
@@ -174,6 +196,15 @@ AWS, chosen as the cloud:
   - Each replayed transition increments the ledger `version`, so it produces a new `transitionSeq` and `resultId`.
   - Replayed events keep their original `customersequence` and are exempt from the regression check. `last_accepted_seq` only moves forward.
   - `results-only` replay doesn't change the ledger: it re-emits the current result as it stands, with the same `resultId`.
+- **The four operations are distinct:**
+
+| Operation | Applies to | Payload | Provider call / Idempotency-Key | Duplicate risk | Ordering |
+|---|---|---|---|---|---|
+| **RETRY** | the blocking event of a parked customer | unchanged | `eventId` if the outcome is unknown (`RETRY_EXHAUSTED`); `eventId:releaseId` if it was known-final (validation or 4xx) | none: an unknown outcome is deduped by P1, and a known-final one was never accepted | drained by the owner, first in the customer's held queue |
+| **REPLACE** | the blocking event | a corrected payload (approver); the original is kept in `operator_audit` | `eventId:releaseId`; the eventId identity is kept | none: the original was never accepted | takes the original's position |
+| **SKIP** | the blocking event | n/a | **no call**; becomes `SKIPPED` (terminal) | none | the drain continues with the next held event |
+| **REDELIVER** | an event that was already **completed** | unchanged | `eventId:replayId` (approver plus a dry run) | **an intentional, approved duplicate.** The provider sends the message again, which is the purpose; it is audited, never silent. | the customer is parked for the replay, and the selected events are re-sent in their original relative order with nothing interleaved. It can't, and doesn't claim to, restore historical order relative to later events that were already delivered. |
+
 - **Time-range replay** runs a separate consumer group on the input topic from a timestamp or offset range, with a filter by customer, tenant or event IDs. It has two modes. `results-only` republishes stored results from the ledger without calling the provider. `redeliver` sends to the provider again, ignoring ledger dedup for the selected events, and needs a second approver plus a mandatory dry run that shows counts. A redelivery uses `Idempotency-Key = eventId + ":" + replayId`, because otherwise the provider would dedup it and silently do nothing. The replay job **never calls the provider itself**. It parks each affected customer (`reason = REPLAY`), inserts the selected events into `parked_event` ahead of that customer's held events, and requests release. The partition owner then drains them under the lease epoch (§7.2), so there is a single sender per customer and no interleaving with live traffic. Replay drains are capped at 20% of the tenant's tokens so live traffic is never starved.
 - Every replay produces audit records: actor, reason, scope, counts and timestamps.
 
@@ -199,7 +230,7 @@ Errors: `403 TENANT_NOT_AUTHORISED`, `404 CUSTOMER_NOT_PARKED`, `409 RELEASE_IN_
 
 ### 8.1 Input envelope: CloudEvents 1.0, `type = com.crm.contact.requested`, major version 1
 
-Required envelope fields: `specversion`, `id` (eventId, UUID), `source`, `type`, `subject` (customerId), `time`, `datacontenttype`, `dataschema` (registry URI with minor version). Extensions: `tenantid`, `correlationid`, `traceparent`, `customersequence` (optional but strongly preferred, A1), and `templateversion` (optional, A8). `data` fields: `eventId`, `customerId`, `templateId`, `parameters` (map of string to string), `channel` (`SMS | EMAIL | PUSH | WHATSAPP`), `consent { status: GRANTED | DENIED | WITHDRAWN | UNKNOWN, capturedAt }`.
+Required envelope fields: `specversion`, `id` (**the canonical eventId**, UUID; it is not repeated inside `data`), `source`, `type`, `subject` (customerId), `time`, `datacontenttype`, `dataschema` (registry URI with minor version). Extensions: `tenantid`, `correlationid`, `traceparent`, `customersequence` (optional but strongly preferred, A1), and `templateversion` (optional, A8). `data` fields: `customerId` (must equal `subject`, otherwise `SCHEMA_INVALID`), `templateId`, `parameters` (map of string to string), `channel` (`SMS | EMAIL | PUSH | WHATSAPP`), `consent { status: GRANTED | DENIED | WITHDRAWN | UNKNOWN, capturedAt }`.
 
 **Versioning:**
 - The major version is in `type` and in the topic name (`.v1`).
@@ -209,11 +240,11 @@ Required envelope fields: `specversion`, `id` (eventId, UUID), `source`, `type`,
 
 ### 8.2 Delivery-result event: `type = com.adapter.contact.delivery-result`, v1
 
-Topic `contact.delivery-results.v1`, keyed by customerId. `id` = resultId = `UUIDv5(namespace, eventId + ":" + transitionSeq)`. One result is written per ledger transition (§7.4). `data` fields:
-- `resultId`, `eventId`, `transitionSeq`, `customerId`, `tenantId`, `correlationId`
+Topic `contact.delivery-results.v1`, keyed by customerId. The CloudEvents `id` **is** the resultId: `UUIDv5(namespace, eventId + ":" + transitionSeq)`. It is not repeated inside `data`. One result is written per ledger transition into a reportable status (§7.4). `data` fields:
+- `eventId` (the input event's CloudEvents `id`), `transitionSeq`, `customerId`, `tenantId`, `correlationId`
 - `status`: `DELIVERED | SUPPRESSED_NO_CONSENT | REJECTED | PARKED | SKIPPED`
 - `terminal`: boolean, fixed by status (table below)
-- `parked`: boolean
+- `parked`: boolean, and `park { blockingEventId, parkedAt, heldCount }` when parked
 - `templateVersion`
 - `reason { code, category: VALIDATION | CONSENT | PROVIDER_PERMANENT | RETRY_EXHAUSTED | SEQUENCE | ORDERING | OPERATOR, retryable, detail }`
 - `blockedByEventId`
@@ -234,7 +265,7 @@ Topic `contact.delivery-results.v1`, keyed by customerId. `id` = resultId = `UUI
 
 Every event eventually reaches exactly one terminal status. Consumers treat the highest `transitionSeq` per `eventId` as current.
 
-**Error codes:** `SCHEMA_INVALID`, `UNSUPPORTED_VERSION`, `TEMPLATE_UNKNOWN`, `TEMPLATE_CHANNEL_MISMATCH`, `TEMPLATE_PARAM_MISSING`, `PAYLOAD_TOO_LARGE`, `CONSENT_NOT_GRANTED`, `PROVIDER_REJECTED_4XX`, `RETRY_EXHAUSTED`, `SEQUENCE_REGRESSION`, `DUPLICATE_CONFLICT`, `SKIPPED_BY_OPERATOR`, `HELD_BEHIND_BLOCKER` (reason for held PARKED events, category ORDERING; 13 codes).
+**Error codes:** `SCHEMA_INVALID`, `UNSUPPORTED_VERSION`, `TEMPLATE_UNKNOWN`, `TEMPLATE_CHANNEL_MISMATCH`, `TEMPLATE_PARAM_MISSING`, `PAYLOAD_TOO_LARGE`, `CONSENT_NOT_GRANTED`, `PROVIDER_REJECTED_4XX`, `RETRY_EXHAUSTED`, `SEQUENCE_REGRESSION`, `DUPLICATE_CONFLICT`, `SKIPPED_BY_OPERATOR`, `HELD_BEHIND_BLOCKER` (reason for held PARKED events, category ORDERING), `IDEMPOTENCY_CONFLICT` (14 codes).
 
 The final deliverable shows sample JSON for E1 (`DELIVERED`), E2 (`REJECTED`, parked) and E3 (`PARKED`, blocked by E2).
 
@@ -288,7 +319,7 @@ The final deliverable shows sample JSON for E1 (`DELIVERED`), E2 (`REJECTED`, pa
 - Page on `DUPLICATE_CONFLICT`.
 - Warn when 429s have persisted for more than 5 minutes.
 - **Long-blocked customer:** warn when a customer has been blocked for more than 1 hour (`customer_blocked_duration_seconds > 3600`), and escalate to the service owner after 4 hours.
-- Page when `outbox_oldest_unpublished_age_seconds` exceeds 60.
+- Outbox: warn when `outbox_oldest_unpublished_age_seconds` exceeds 60. Page when it exceeds 300, or when unpublished rows pass 50% of the cap. Back-pressure starts at 80%.
 - Warn when `lease_fencing_rejections_total` is greater than 0 outside a deployment window.
 - Warn on any `SEQUENCE_REGRESSION`.
 
@@ -317,12 +348,12 @@ Repo layout (my call):
 - `README.md`: index, assumptions summary, how to read the submission.
 - `docs/brief.md`: the brief, transcribed verbatim. This is the checklist source for `06`.
 - `docs/01-component-diagram.md`: one component diagram (Mermaid).
-- `docs/02-sequence-normal.md`: normal-flow sequence (Mermaid).
-- `docs/03-sequence-poison.md`: the C123 poison-message sequence (Mermaid).
-- `docs/04-contracts.md`: input envelope, result event, sample JSON (E1/E2/E3 plus one other-customer event), error codes, versioning, operator API excerpt, data models.
-- `docs/05-explanation.md`: **at most two pages** on ordering, scaling and recovery, plus a short section each on dedup and retry, rate limiting, DLQ, poison handling, replay and observability, security, and assumptions.
-- `docs/06-design-question-map.md`: maps each design question, deliverable and evaluation criterion to where it is answered.
-- `submission/`: a PDF render of the explanation, to check the two-page limit (via a Markdown-to-PDF tool; the builder picks it).
+- `docs/02-normal-flow-sequence.md`: normal-flow sequence (Mermaid).
+- `docs/03-poison-message-sequence.md`: the C123 poison-message sequence (Mermaid).
+- `docs/04-event-contracts-and-json.md`: input envelope, result event, sample JSON (E1/E2/E3 plus one other-customer event), error codes, versioning, operator API excerpt, data models.
+- `docs/05-system-design-explanation.md` and its PDF `docs/05-system-design-explanation.pdf`: **at most two pages** on ordering, scaling and recovery, plus a short section each on dedup and retry, rate limiting, DLQ, poison handling, replay and observability, security, and assumptions.
+- `docs/06-requirement-mapping.md`: maps each design question, deliverable and evaluation criterion to where it is answered.
+- `submission/Final-Submission.pdf`: every deliverable in one PDF, with the diagrams rendered.
 
 **Git hygiene:**
 - Conventional Commits (`docs:`, `chore:`, and so on).
