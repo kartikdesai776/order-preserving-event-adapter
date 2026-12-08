@@ -62,7 +62,7 @@ AWS, chosen as the cloud:
 ## 6. Assumptions that materially change correctness or capacity
 
 - **A1. The CRM keys its topic by `customerId`.** Kafka then keeps per-customer order within a partition. If the source is not keyed, per-customer order is lost before the adapter sees it, and re-keying can't recover it. This is a precondition we state, not something we redesign.
-- **A2. The provider tenant is in the event (`tenantId`).** The 100 rps limit is enforced per tenant. **Capacity consequence:** a single tenant can never take more than 100 rps, so the sustained 1,000/s peak and the 3,000/s burst queue up in Kafka. A 2-minute burst is about 360k events, and draining it takes `backlog / (90 − inflow rate)` seconds at the 90 rps working rate. If the long-run average per tenant reaches or exceeds 90/s, the backlog grows without bound. That needs a higher provider quota or more tenants, which is outside the adapter. Lag alerts expose it (§8).
+- **A2. The provider tenant is in the event (`tenantId`), and each tenant gets its own adapter consumer group** (§7.2). Every group reads the whole input topic and handles only its tenant's events. A tenant that is throttled, in an outage, or over quota pauses only its own group, never other tenants' customers. Reading 1,000/s per group is cheap. **Capacity consequence:** one tenant can never be served faster than 100 rps (90 rps working rate). The 1,000/s peak and the 3,000/s burst are therefore absorbed as Kafka lag and drained at `backlog / (90 − tenant inflow)`. For example, a 2-minute 3,000/s burst on one tenant is about 360k events, which takes about 67 min to drain if the tenant's other traffic is near zero. The design holds only if each tenant's **long-run average inflow is below 90/s**. If a tenant sustains more than that, no adapter design can keep up. It needs a higher provider quota, which is outside scope. We state this rather than hide it, and lag-time alerts (§10) catch it before Kafka retention (A5) is at risk. That keeps the broker a *bounded, monitored* buffer, not an uncontrolled queue.
 - **A3. The provider accepts an idempotency key** (`Idempotency-Key: <eventId>`). Without it, a timeout after the provider has already accepted a request can produce a duplicate send. The design then gives at-least-once delivery to the provider instead of effectively-once. Stated explicitly.
 - **A4. The provider resolves the recipient address from `customerId`, or the address is in `parameters`.** The brief's payload has no address field, and we add none.
 - **A5. Kafka retention of at least 7 days** on the input topic. That comfortably covers a 30-minute outage (about 1.8M events, roughly 2 GB at about 1 KB each) plus a drain window.
@@ -88,8 +88,10 @@ AWS, chosen as the cloud:
 - **48 partitions** are provisioned up front, because changing the partition count remaps keys and breaks order during the change. There are 4–12 adapter pods (HPA on lag), each owning several partitions.
 - Inside a pod, each partition is split into **per-customer lanes**: at most one in-flight event per customer, with parallelism across customers. The idea is the same as Confluent Parallel Consumer's key-ordered mode.
 - Throughput is set by the provider, not the consumers. Needed in-flight requests ≈ rate × latency (90 × 2 s p99 ≈ 180), so the per-pod in-flight cap is about 64.
-- **Bounded buffering:** each partition holds at most 5,000 uncommitted, buffered records. When a partition is full, it is `pause()`d, and the backlog stays in Kafka.
-- **Rebalance safety:** on partition revoke, the pod drains or abandons in-flight work and commits the low watermark. On assign, the new owner loads that partition's parked customers from the DB. Conditional ledger transitions, a version column, and the provider idempotency key stop the old and new owners from double-sending.
+- **Tenant isolation:** each provider tenant has its own consumer group (`contact-adapter.<tenantId>`), which reads every partition and marks other tenants' events done without processing them. Pausing for back-pressure is therefore per tenant. This is the only way to isolate tenants without changing the CRM's partition key, which is out of scope.
+- **Bounded buffering:** each partition holds at most 5,000 uncommitted, buffered records. When a partition is full, it is `pause()`d, and the backlog stays in Kafka. Inside a tenant group, a full partition only happens when the tenant as a whole can't send (rate limit or circuit), and then every customer of that tenant is waiting anyway.
+- **Hot customer during retry:** each customer may have at most 100 buffered events behind an in-lane retry. A customer that exceeds this is **spilled to the parked store** (reason `RETRY_IN_PROGRESS`, auto-released once the retry succeeds), so it can't fill the partition buffer and stall its neighbours. Spilling only happens while the tenant's circuit is closed. While it is open, nothing spills (§7.3).
+- **Rebalance safety (fencing):** the `partition_lease(tenant_id, partition, epoch)` table holds an epoch per partition. On assignment, the new owner increments the epoch and only then loads that partition's parked customers. Every parking or draining transaction includes `UPDATE partition_lease … WHERE epoch = :myEpoch` and rolls back if the epoch has moved on. A zombie old owner therefore can't park C123/E2 after the new owner has loaded state. Its transaction fails, the offset stays uncommitted, and the new owner re-reads and parks E2 itself, so E3 never overtakes E2. Conditional ledger transitions (version column) and the provider idempotency key cover the remaining in-flight double-send window.
 
 ### 7.3 Failure classification and handling
 
@@ -100,6 +102,8 @@ AWS, chosen as the cloud:
 | Transient, event-level | Timeout, single 5xx, 409 conflict | Retry in the lane with exponential back-off and full jitter (1 s, 2 s, 4 s … capped at 60 s), up to 8 attempts or 10 minutes. Then park the customer with reason `RETRY_EXHAUSTED`, which the parked scheduler retries automatically every 5 minutes. |
 | Provider throttling | 429 | Honour `Retry-After`. The tenant's bucket drops its rate multiplicatively (×0.5) and recovers additively. No attempt is consumed. |
 | Provider outage | 5xx, timeouts, connection errors on more than 50% of at least 20 calls in 30 s | **Circuit OPEN** for the tenant. Lanes for that tenant wait, and once buffers fill the partitions pause. One half-open probe runs every 30 s. Nothing is parked or dead-lettered, and the outage backlog stays in Kafka. On close, the token bucket ramps delivery back up. |
+
+**Retry budget clock:** an event's attempt count and its 10-minute window only advance while the tenant's circuit is CLOSED and the failure is the event's own. Time spent waiting on an open circuit, on `Retry-After`, or on the token bucket is frozen and doesn't count. A 30-minute outage therefore never parks a customer or sends anything to the DLQ, and the outage backlog stays in Kafka.
 
 ### 7.4 Deduplication and idempotency
 
@@ -112,13 +116,16 @@ AWS, chosen as the cloud:
 
 - **`parked_customer`**: `customer_id PK, tenant_id, partition, blocking_event_id, reason_code, parked_at, state (PARKED | RELEASE_REQUESTED | DRAINING), held_count`.
 - **`parked_event`**: `event_id PK, customer_id, kafka_offset, payload (KMS-encrypted), status, held_at`. Ordered by `kafka_offset`.
-- **Bounds:** at most 10,000 held events per customer, and a global cap of 500k rows. A warning fires at 80% of the global cap. When the cap is reached, consumption pauses and someone is paged, so the DB never absorbs unbounded traffic. Nothing is auto-dropped.
+- **Bounds:** these apply to the parked store, never to an outage backlog (§7.3), so the DB only ever holds events for customers that are individually stuck.
+  - **Per customer, 10,000 held events (a soft cap).** Reaching it pages someone, with the customer ID. Holding continues: events are never dropped and the partition isn't paused, so one noisy poisoned customer can't block its neighbours.
+  - **Per tenant, 500k rows (the hard cap).** A warning fires at 80%. At 100%, that tenant's group pauses, someone is paged, and only that tenant stops. This is the last-resort guard that stops the DB becoming an uncontrolled queue. It is sized to hold any single customer's realistic backlog for the 72-hour escalation window.
+  - Nothing is ever auto-dropped. Losing an event silently is worse than pausing one tenant.
 - **Only the partition owner drains a customer.** An operator action sets `RELEASE_REQUESTED`. The owning pod's lane drains held events in offset order through the normal pipeline. Live events for that customer keep appending until the backlog is empty, then the row is deleted in the same transaction as the emptiness check. This prevents races between live and drained events.
 
 ### 7.6 Mandatory scenario: C123 / E1 ✓, E2 ✗ validation, E3 + 20,000 others waiting
 
 1. E1 is validated, throttled and delivered. The ledger records `DELIVERED` and a result is published.
-2. E2 fails validation (e.g. `TEMPLATE_PARAM_MISSING`). The failure is permanent, so there is no retry loop. In one DB transaction: the ledger is set to `REJECTED`, `parked_customer(C123, blocking=E2)` is inserted, and E2 is stored in `parked_event`. Then E2 goes to the DLQ topic with error headers, a `REJECTED` result is published with `parked=true`, and the offset becomes done.
+2. E2 fails validation (e.g. `TEMPLATE_PARAM_MISSING`). The failure is permanent, so there is no retry loop. In one DB transaction, fenced by the partition lease epoch (§7.2): the ledger is set to `REJECTED`, `parked_customer(C123, blocking=E2)` is inserted, and E2 is stored in `parked_event`. Then E2 goes to the DLQ topic with error headers, a `REJECTED` result is published with `parked=true`, and the offset becomes done.
 3. E3 for C123 arrives. The lane sees C123 is parked, holds E3 in `parked_event`, publishes a `PARKED` result with `blockedByEventId=E2`, and marks the offset done. **E3 is never sent ahead of E2.**
 4. The 20,000 events for other customers flow through their own lanes. The partition's low watermark keeps advancing, because the C123 events count as done once they are durably parked. They are limited only by the provider rate (about 220 s at 90 rps).
 5. Alerts fire on `parked_customers > 0` and `oldest_parked_age > 15 min`. The operator inspects (redacted view) and chooses: **RETRY** (re-validate after a config or template fix), **REPLACE** (send a corrected E2′ in E2's position, audited, which needs a second approver), or **SKIP** (mark E2 terminal `SKIPPED`, audited, which also needs a second approver).
@@ -128,7 +135,7 @@ AWS, chosen as the cloud:
 
 - **Parked actions** (RETRY, REPLACE, SKIP) go through the operator API (§7.8) and are audited.
 - **DLQ re-drive** feeds events from the DLQ topic back in through the parked mechanism, so they stay in order.
-- **Time-range replay** runs a separate consumer group on the input topic from a timestamp or offset range, with a filter by customer, tenant or event IDs. It has two modes. `results-only` republishes stored results from the ledger without calling the provider. `redeliver` sends to the provider again, ignoring ledger dedup for the selected events, and needs a second approver plus a mandatory dry run that shows counts. Replay first parks the affected customers so it never interleaves with their live events. Its token share is capped at 20% of the tenant bucket so live traffic is never starved.
+- **Time-range replay** runs a separate consumer group on the input topic from a timestamp or offset range, with a filter by customer, tenant or event IDs. It has two modes. `results-only` republishes stored results from the ledger without calling the provider. `redeliver` sends to the provider again, ignoring ledger dedup for the selected events, and needs a second approver plus a mandatory dry run that shows counts. A redelivery uses `Idempotency-Key = eventId + ":" + replayId`, because otherwise the provider would dedup it and silently do nothing. The replay job **never calls the provider itself**. It parks each affected customer (`reason = REPLAY`), inserts the selected events into `parked_event` ahead of that customer's held events, and requests release. The partition owner then drains them under the lease epoch (§7.2), so there is a single sender per customer and no interleaving with live traffic. Replay drains are capped at 20% of the tenant's tokens so live traffic is never starved.
 - Every replay produces audit records: actor, reason, scope, counts and timestamps.
 
 ### 7.8 Operator API (contract excerpt)
@@ -220,6 +227,7 @@ The final deliverable shows sample JSON for E1 (`DELIVERED`), E2 (`REJECTED`, pa
 
 Repo layout (my call):
 - `README.md`: index, assumptions summary, how to read the submission.
+- `docs/brief.md`: the brief, transcribed verbatim. This is the checklist source for `06`.
 - `docs/01-component-diagram.md`: one component diagram (Mermaid).
 - `docs/02-sequence-normal.md`: normal-flow sequence (Mermaid).
 - `docs/03-sequence-poison.md`: the C123 poison-message sequence (Mermaid).
