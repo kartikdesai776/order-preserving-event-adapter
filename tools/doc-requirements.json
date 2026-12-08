@@ -1,0 +1,1 @@
+{ "README.md": { "mermaid": 0, "mustContain": ["docs/brief.md", "npm run check"] } }

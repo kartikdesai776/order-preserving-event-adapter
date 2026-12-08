@@ -1,0 +1,14 @@
+{
+  "name": "contact-event-adapter-submission",
+  "private": true,
+  "type": "module",
+  "description": "Design submission for System Design Question 2. tools/ holds document checks only, not product code.",
+  "scripts": {
+    "check": "node tools/check-docs.mjs --render",
+    "check:fast": "node tools/check-docs.mjs"
+  },
+  "devDependencies": {
+    "@mermaid-js/mermaid-cli": "^11.4.0",
+    "marked": "^15.0.0"
+  }
+}

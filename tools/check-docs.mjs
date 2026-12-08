@@ -1,0 +1,92 @@
+#!/usr/bin/env node
+// Document checker for the submission. Validates documents only; this is not product code.
+// Usage: node tools/check-docs.mjs [--render] [--only <path>] [--brief-coverage] [--consistency]
+import { readFileSync, existsSync, mkdirSync, writeFileSync, readdirSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { join } from 'node:path';
+
+const STATUS_ENUM = ['DELIVERED', 'SUPPRESSED_NO_CONSENT', 'REJECTED', 'PARKED', 'SKIPPED'];
+const args = process.argv.slice(2);
+const flag = (f) => args.includes(f);
+const onlyIdx = args.indexOf('--only');
+const only = onlyIdx >= 0 ? args[onlyIdx + 1] : null;
+const requirements = JSON.parse(readFileSync('tools/doc-requirements.json', 'utf8'));
+const failures = [];
+const fail = (file, reason) => failures.push(`FAIL ${file}: ${reason}`);
+
+function blocks(text, lang) {
+  const re = new RegExp('```' + lang + '\\r?\\n([\\s\\S]*?)```', 'g');
+  return [...text.matchAll(re)].map((m) => m[1]);
+}
+
+function statuses(obj, out = []) {
+  if (obj && typeof obj === 'object') {
+    if (obj.data && typeof obj.data === 'object' && 'status' in obj.data) out.push(obj.data.status);
+    for (const v of Object.values(obj)) statuses(v, out);
+  }
+  return out;
+}
+
+function checkFile(file, req) {
+  if (!existsSync(file)) return fail(file, 'file missing');
+  const text = readFileSync(file, 'utf8');
+  const mermaid = blocks(text, 'mermaid');
+  if (req.mermaid != null && mermaid.length !== req.mermaid) {
+    fail(file, `expected ${req.mermaid} mermaid block(s), found ${mermaid.length}`);
+  }
+  blocks(text, 'json').forEach((b, i) => {
+    let parsed;
+    try { parsed = JSON.parse(b); } catch (e) { return fail(file, `json block ${i + 1} invalid: ${e.message}`); }
+    if (req.jsonStatusEnum) {
+      for (const s of statuses(parsed)) {
+        if (!STATUS_ENUM.includes(s)) fail(file, `json block ${i + 1} has status "${s}" outside the enum`);
+      }
+    }
+  });
+  for (const phrase of req.mustContain ?? []) {
+    if (!text.includes(phrase)) fail(file, `missing required phrase "${phrase}"`);
+  }
+  if (flag('--render')) {
+    mkdirSync('tmp', { recursive: true });
+    mermaid.forEach((src, i) => {
+      const base = join('tmp', `${file.replace(/[\\/]/g, '_')}.${i + 1}.mmd`);
+      writeFileSync(base, src);
+      const r = spawnSync('npx', ['mmdc', '-q', '-i', base, '-o', `${base}.svg`, '-p', 'tools/puppeteer.json'],
+        { shell: true, encoding: 'utf8' });
+      if (r.status !== 0) fail(file, `mermaid block ${i + 1} failed to render: ${(r.stderr || r.stdout).split('\n').find((l) => l.trim()) ?? 'unknown error'}`);
+    });
+  }
+}
+
+function briefCoverage() {
+  const map = 'docs/06-design-question-map.md';
+  if (!existsSync(map)) return fail(map, 'file missing (brief coverage)');
+  const mapText = readFileSync(map, 'utf8');
+  const firstCells = mapText.split('\n').filter((l) => l.startsWith('|')).map((l) => l.split('|')[1]?.trim() ?? '');
+  let section = '';
+  for (const line of readFileSync('docs/brief.md', 'utf8').split('\n')) {
+    if (line.startsWith('#')) { section = line; continue; }
+    if (section.includes('Repository rules') || section.includes('Given Technical Constraints')) continue;
+    const m = line.match(/^(?:- |\d+\. )(.*)$/);
+    if (!m) continue;
+    const item = m[1].trim();
+    if (!firstCells.some((c) => c.includes(item))) fail(map, `brief item not mapped: "${item.slice(0, 70)}"`);
+  }
+}
+
+function consistency() {
+  for (const f of readdirSync('docs').filter((n) => /^0\d-.*\.md$/.test(n)).map((n) => join('docs', n))) {
+    readFileSync(f, 'utf8').split('\n').forEach((line, i) => {
+      if (line.includes('retry-1m') && !line.includes('Rejected')) fail(f, `line ${i + 1}: retry topics are only allowed in the rejected-approach note`);
+      if (/100 (rps|requests\/s)/.test(line) && !line.includes('per tenant')) fail(f, `line ${i + 1}: provider limit must say "per tenant" (working rate is 90 rps)`);
+    });
+  }
+}
+
+const targets = only ? { [only]: requirements[only] ?? { mermaid: null } } : requirements;
+for (const [file, req] of Object.entries(targets)) checkFile(file, req);
+if (flag('--brief-coverage')) briefCoverage();
+if (flag('--consistency')) consistency();
+
+if (failures.length) { console.log(failures.join('\n')); process.exit(1); }
+console.log(`OK ${Object.keys(targets).length} file(s) checked`);
