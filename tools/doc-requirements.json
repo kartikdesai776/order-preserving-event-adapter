@@ -1,1 +1,28 @@
-{ "README.md": { "mermaid": 0, "mustContain": ["docs/brief.md", "npm run check"] } }
+{
+  "README.md": {
+    "mermaid": 0,
+    "mustContain": [
+      "docs/brief.md",
+      "npm run check"
+    ]
+  },
+  "docs/01-component-diagram.md": {
+    "mermaid": 1,
+    "mustContain": [
+      "crm.contact-events.v1",
+      "contact.delivery-results.v1",
+      "contact.events.dlq.v1",
+      "contact-adapter.<tenantId>",
+      "Aurora PostgreSQL",
+      "ElastiCache Redis",
+      "Glue Schema Registry",
+      "Secrets Manager",
+      "Operator API",
+      "partition_lease",
+      "Outbox publisher",
+      "outbox",
+      "Template catalog",
+      "Out of scope"
+    ]
+  }
+}
