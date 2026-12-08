@@ -19,10 +19,13 @@ function blocks(text, lang) {
   return [...text.matchAll(re)].map((m) => m[1]);
 }
 
-function statuses(obj, out = []) {
+const TERMINAL = { DELIVERED: true, SUPPRESSED_NO_CONSENT: true, SKIPPED: true, REJECTED: false, PARKED: false };
+const RESULT_FIELDS = ['resultId', 'eventId', 'transitionSeq', 'terminal'];
+
+function results(obj, out = []) {
   if (obj && typeof obj === 'object') {
-    if (obj.data && typeof obj.data === 'object' && 'status' in obj.data) out.push(obj.data.status);
-    for (const v of Object.values(obj)) statuses(v, out);
+    if (obj.data && typeof obj.data === 'object' && 'status' in obj.data) out.push(obj.data);
+    for (const v of Object.values(obj)) results(v, out);
   }
   return out;
 }
@@ -38,8 +41,10 @@ function checkFile(file, req) {
     let parsed;
     try { parsed = JSON.parse(b); } catch (e) { return fail(file, `json block ${i + 1} invalid: ${e.message}`); }
     if (req.jsonStatusEnum) {
-      for (const s of statuses(parsed)) {
-        if (!STATUS_ENUM.includes(s)) fail(file, `json block ${i + 1} has status "${s}" outside the enum`);
+      for (const r of results(parsed)) {
+        if (!STATUS_ENUM.includes(r.status)) fail(file, `json block ${i + 1} has status "${r.status}" outside the enum`);
+        for (const k of RESULT_FIELDS) if (!(k in r)) fail(file, `json block ${i + 1} result missing "${k}"`);
+        if (r.status in TERMINAL && 'terminal' in r && r.terminal !== TERMINAL[r.status]) fail(file, `json block ${i + 1}: status ${r.status} must have terminal=${TERMINAL[r.status]}`);
       }
     }
   });
@@ -83,7 +88,7 @@ function consistency() {
   }
 }
 
-const targets = only ? { [only]: requirements[only] ?? { mermaid: null } } : requirements;
+const targets = only ? { [only]: requirements[only] ?? { mermaid: null, jsonStatusEnum: true } } : requirements;
 for (const [file, req] of Object.entries(targets)) checkFile(file, req);
 if (flag('--brief-coverage')) briefCoverage();
 if (flag('--consistency')) consistency();
