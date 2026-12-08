@@ -15,6 +15,14 @@ This repo designs the integration service that consumes CRM customer-contact eve
 | 6 | Map from every brief item to its answer | [docs/06-design-question-map.md](docs/06-design-question-map.md) |
 | — | Design spec (full reasoning) | [docs/superpowers/specs/2026-12-08-contact-event-adapter-design.md](docs/superpowers/specs/2026-12-08-contact-event-adapter-design.md) |
 
+## Key decisions
+
+1. **Kafka on Amazon MSK, keyed by customerId**, with 48 partitions. Per-customer lanes inside each partition give per-customer order and parallelism across customers.
+2. **Park, don't block.** A failing customer's blocking event and every later event for that customer move to a bounded parked store. The partition and all other customers keep flowing.
+3. **A strict hold for C123.** E3 waits behind E2 until an operator retries, replaces or skips E2 (replace and skip need an approver). The owner then drains them in order.
+4. **One consumer group per provider tenant** (at most 10), with a 90 rps token bucket each. Provider throttling or an outage pauses consumption, so the backlog stays in Kafka: bounded and alerted, never an uncontrolled queue.
+5. **Correctness under failure:** epoch-fenced transitions, `IN_FLIGHT` reconciliation on rebalance, the provider `Idempotency-Key`, and a transactional outbox for results and the DLQ. Residual limits are stated as assumptions.
+
 ## How to verify
 
 ```

@@ -123,5 +123,12 @@
       "A8",
       "residual"
     ]
+  },
+  "docs/06-design-question-map.md": {
+    "mermaid": 0,
+    "mustContain": [
+      "C123",
+      "Back-pressure design"
+    ]
   }
 }
