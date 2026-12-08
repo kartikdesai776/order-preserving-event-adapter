@@ -595,8 +595,8 @@ operator_audit (                                                   -- append-onl
 
 | Item | Value |
 |---|---|
-| Growth | ≤ 1 row per processed event + 1 per DLQ copy: ≤ about 90 rows/s per tenant, about 2 KB per row |
-| Unpublished cap | **250,000 rows per tenant** (about 46 min at full rate, about 500 MB); ≤ about 5 GB for 10 tenants, sized into Aurora storage |
+| Growth | 1 row per processed event (result), **2 rows per rejected event** (result + DLQ copy). Rows that need no provider call (validation failures, held `PARKED`, `SUPPRESSED_NO_CONSENT`) are not limited by the 90 rps token bucket; they arrive at read speed. Worst case, a mass validation failure (e.g. a bad template deploy) at the 1,000/s peak gives about **2,000 rows/s**, or about 6,000 rows/s during a 3,000/s burst. About 2 KB per row. |
+| Unpublished cap | **250,000 rows per tenant** (about 500 MB); ≤ about 5 GB for 10 tenants, sized into Aurora storage. Rows accumulate only while Kafka publication is failing. Time to the 80% back-pressure point (200,000 rows): about 37 min at 90 rows/s (normal delivery), about 100 s at 2,000 rows/s, about 33 s at 6,000 rows/s. The **80% back-pressure, not the growth rate, is what bounds the outbox.** |
 | Maximum unpublished age | target < 5 s. Warn at oldest > 60 s; page at > 300 s or at ≥ 50% of the cap |
 | Back-pressure | at **80% of the cap**, the tenant group stops taking new events (pauses partitions, stops dispatching), so no new rows are created. In-flight lanes finish and record their outcome. Resumes below 60%. The backlog stays in Kafka. |
 | Never discarded | unpublished rows are never deleted. The ledger remains the system of record, and `results-only` replay can re-emit any result. |
