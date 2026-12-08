@@ -25,7 +25,8 @@
       "Outbox publisher",
       "outbox",
       "Template catalog",
-      "Out of scope"
+      "Out of scope",
+      "replay_request"
     ]
   },
   "docs/02-normal-flow-sequence.md": {
@@ -72,7 +73,8 @@
       "customer_blocked_duration",
       "transitionSeq 3",
       "eventId:releaseId",
-      "/v1/tenants/tenant-retail-uk/parked/C123"
+      "/v1/tenants/tenant-retail-uk/parked/C123",
+      "INSERT ledger E3"
     ]
   },
   "docs/04-event-contracts-and-json.md": {
@@ -111,13 +113,23 @@
       "tenant-scoped",
       "IDEMPOTENCY_IN_PROGRESS",
       "IDEMPOTENCY_CONFLICT",
-      "14 codes",
       "REDELIVER",
       "C456",
       "\"park\"",
       "canonical",
       "Outbox capacity",
-      "dispatchSeq"
+      "dispatchSeq",
+      "OUTCOME_UNKNOWN",
+      "KEY_WINDOW_EXPIRED",
+      "firstAttemptAt + 24 h",
+      "data.replayId",
+      "replay_request",
+      "16 codes",
+      "RETRY_IN_PROGRESS",
+      "REPLAY_IN_PROGRESS",
+      "INTEGRITY",
+      "\"heldCount\": 1, \"state\": \"DRAINING\"",
+      "INSERT INTO delivery_ledger"
     ]
   },
   "docs/05-system-design-explanation.md": {
@@ -158,7 +170,9 @@
       "20,000",
       "DELIVERED",
       "PARKED",
-      "SKIPPED"
+      "SKIPPED",
+      "100 buffered events",
+      "OUTCOME_UNKNOWN"
     ]
   },
   "docs/06-requirement-mapping.md": {
@@ -171,7 +185,7 @@
       "IDEMPOTENCY_IN_PROGRESS",
       "REDELIVER",
       "Final-Submission.pdf",
-      "14 error and reason codes",
+      "16 error and reason codes",
       "P1",
       "dispatchSeq",
       "250,000"
