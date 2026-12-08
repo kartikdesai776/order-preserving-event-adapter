@@ -7,8 +7,9 @@
     ]
   },
   "docs/01-component-diagram.md": {
-    "mermaid": 1,
+    "mermaid": 0,
     "mustContain": [
+      "assets/01-component-diagram.svg",
       "crm.contact-events.v1",
       "contact.delivery-results.v1",
       "contact.events.dlq.v1",
@@ -25,7 +26,7 @@
       "Out of scope"
     ]
   },
-  "docs/02-sequence-normal.md": {
+  "docs/02-normal-flow-sequence.md": {
     "mermaid": 1,
     "mustContain": [
       "Idempotency-Key",
@@ -44,7 +45,7 @@
       "UUIDv5(E1:3)"
     ]
   },
-  "docs/03-sequence-poison.md": {
+  "docs/03-poison-message-sequence.md": {
     "mermaid": 1,
     "mustContain": [
       "C123",
@@ -72,7 +73,7 @@
       "/v1/tenants/tenant-retail-uk/parked/C123"
     ]
   },
-  "docs/04-contracts.md": {
+  "docs/04-event-contracts-and-json.md": {
     "mermaid": 0,
     "jsonStatusEnum": true,
     "mustContain": [
@@ -109,7 +110,7 @@
       "13 codes"
     ]
   },
-  "docs/05-explanation.md": {
+  "docs/05-system-design-explanation.md": {
     "mermaid": 0,
     "mustContain": [
       "## Ordering",
@@ -139,12 +140,45 @@
       "bulk"
     ]
   },
-  "docs/06-design-question-map.md": {
+  "docs/06-requirement-mapping.md": {
     "mermaid": 0,
     "mustContain": [
       "C123",
       "Back-pressure design",
       "900 rps"
+    ]
+  },
+  "docs/assets/01-component-diagram.svg": {
+    "mermaid": 0,
+    "mustContain": [
+      "CRM",
+      "MSK input topic",
+      "crm.contact-events.v1",
+      "partition key = customerId",
+      "Kafka consumer group",
+      "Customer lane scheduler",
+      "Schema validator",
+      "Dedup / delivery-ledger lookup",
+      "Event transformer",
+      "Rate limiter client",
+      "Circuit breaker",
+      "Provider API client",
+      "Retry scheduler",
+      "Parked-customer manager",
+      "Aurora PostgreSQL",
+      "delivery_ledger",
+      "parked_customer",
+      "parked_event",
+      "outbox",
+      "Outbox publisher",
+      "ElastiCache Redis",
+      "AWS Glue Schema Registry",
+      "Secrets Manager + KMS",
+      "External messaging provider",
+      "contact.delivery-results.v1",
+      "contact.events.dlq.v1",
+      "Operator API",
+      "REDELIVER"
     ]
   }
 }

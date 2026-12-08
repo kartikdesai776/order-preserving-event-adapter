@@ -1,74 +1,42 @@
 # 1. Component Diagram: Contact Event Adapter
 
-Scope: the adapter and its immediate dependencies only. The CRM and the messaging provider are shown as **Out of scope** boundaries and are not redesigned.
+**Scope:** the adapter and its immediate dependencies only. The CRM and the external messaging provider are **Out of scope** boundaries and are not redesigned.
 
-```mermaid
-flowchart LR
-  subgraph SRC["Source (Out of scope)"]
-    CRM["CRM<br/>producer: key = customerId<br/>idempotent producer, acks=all"]
-  end
+![Component diagram of the Contact Event Adapter](assets/01-component-diagram.svg)
 
-  subgraph MSK["Amazon MSK (Kafka)"]
-    IN[("crm.contact-events.v1<br/>48 partitions, key = customerId")]
-    RES[("contact.delivery-results.v1<br/>key = customerId")]
-    DLQ[("contact.events.dlq.v1<br/>audit copy, restricted ACL")]
-  end
+*Source: [assets/01-component-diagram.svg](assets/01-component-diagram.svg). It is hand-laid-out SVG rather than Mermaid, because automatic layout of this many components crossed the main path and was unreadable at page size. The two sequence diagrams are Mermaid.*
 
-  subgraph ADP["Contact Event Adapter: one consumer group per tenant (contact-adapter.&lt;tenantId&gt;) on Amazon EKS"]
-    CON["Consumer and lane scheduler<br/>per-customer lanes, low-watermark commit,<br/>pause/resume, CooperativeSticky rebalance"]
-    VAL["Validator / Transformer<br/>schema, template, consent<br/>+ Template catalog cache"]
-    RL["Rate limiter client<br/>+ circuit breaker (per tenant)"]
-    PC["Provider client<br/>Idempotency-Key, 5 s timeout"]
-    OBP["Outbox publisher<br/>per owned partition, in outbox_id order"]
-    DRN["Parked drainer<br/>owner-only ordered release"]
-    OPS["Operator API<br/>parked: retry / replace / skip, replays"]
-  end
+**Reading the diagram:**
+- The **thick blue path, numbered 1–13**, is one event's main processing path: publish → consume → lane → validate → dedup → transform → circuit breaker → rate limiter → provider client → provider → **one Aurora transaction** (ledger + outbox) → outbox publisher → results topic.
+- **Red** edges are retry and poison isolation (the parked-customer manager).
+- **Thin grey** edges are state reads and writes.
+- **Dashed** edges are configuration and secrets.
+- **Dashed-border** boxes are out of scope.
+- **Observability** (OpenTelemetry → CloudWatch / X-Ray) is emitted by every adapter component and is omitted from the drawing for clarity.
 
-  subgraph DEP["Immediate dependencies"]
-    DB[("Aurora PostgreSQL<br/>delivery_ledger, customer_state,<br/>parked_customer, parked_event,<br/>partition_lease, outbox, operator_audit")]
-    RED[("ElastiCache Redis<br/>token bucket per tenant: 90 rps, burst 10")]
-    SR["Glue Schema Registry<br/>BACKWARD compatibility"]
-    SM["Secrets Manager + KMS<br/>OAuth2 client credentials, encryption keys"]
-    OBS["OpenTelemetry → CloudWatch / X-Ray<br/>metrics, logs, traces, alerts"]
-  end
-
-  subgraph PRV["Messaging Provider (Out of scope)"]
-    API["Provider API<br/>100 requests/s per tenant, 429 / 5xx"]
-  end
-
-  OPR(["Operator / Approver<br/>SSO + RBAC"])
-
-  CRM -- "produce (IAM auth, CRM principal only)" --> IN
-  IN -- "consume (IAM/IRSA, READ ACL)" --> CON
-  CON --> VAL
-  VAL -- "fetch schema (IAM/IRSA)" --> SR
-  VAL --> RL
-  RL -- "take token, atomic Lua (TLS, AUTH)" --> RED
-  RL --> PC
-  PC -- "HTTPS POST (TLS 1.2+, OAuth2 bearer)" --> API
-  PC -. "client secret" .-> SM
-  CON -- "fenced transitions, ledger, park, outbox (TLS, IAM auth)" --> DB
-  DRN -- "drain held events in offset order" --> DB
-  DRN --> VAL
-  OBP -- "read unpublished outbox rows" --> DB
-  OBP -- "publish (IAM/IRSA, WRITE ACL)" --> RES
-  OBP -- "publish" --> DLQ
-  OPR -- "HTTPS (OIDC, mTLS inside the mesh)" --> OPS
-  OPS -- "RELEASE_REQUESTED, audit rows" --> DB
-  ADP -. "OTLP" .-> OBS
-```
-
-## Legend
+## Components
 
 | Component | Responsibility |
 |---|---|
-| **Consumer and lane scheduler** | Reads its tenant's events from `crm.contact-events.v1` (consumer group `contact-adapter.<tenantId>`). It fans each partition out into per-customer lanes, with at most one in-flight event per customer. It commits offsets at the low watermark, pauses partitions under back-pressure, and runs the rebalance protocol (cooperative hand-off, `partition_lease` epoch fence, reconcile `IN_FLIGHT`). |
-| **Validator / Transformer** | Validates against the Glue Schema Registry and the Template catalog cache (template ID, version, channel, placeholders) and checks consent. It maps the event to the provider request. |
-| **Rate limiter client and circuit breaker** | Takes a token from the tenant's ElastiCache Redis bucket for every HTTP attempt. Applies AIMD on 429. Opens the circuit on an outage, which freezes the retry budget. |
-| **Provider client** | Calls the provider with `Idempotency-Key`, `traceparent` and a 5 s timeout. Credentials come from Secrets Manager. |
-| **Outbox publisher** | Publishes committed `outbox` rows (results and DLQ copies) to Kafka in order. Results are never lost between Aurora and Kafka. |
-| **Parked drainer** | When a parked customer is released, the partition owner replays its held events in offset order through the normal pipeline. |
-| **Operator API** | Lists and inspects parked customers (redacted), and runs RETRY, REPLACE, SKIP and replays. REPLACE, SKIP and redelivery need a second approver. Every action is written to `operator_audit`. |
-| **Aurora PostgreSQL** | The source of truth for event state: the dedup ledger, the parked store (bounded), leases, the outbox and the audit log. |
+| **Kafka consumer group** `contact-adapter.<tenantId>` | One per tenant (at most 10). Reads `crm.contact-events.v1`, commits offsets at the low watermark, and pauses partitions under back-pressure. Runs the rebalance protocol: cooperative hand-off, `partition_lease` epoch fence, and reconciling `IN_FLIGHT` to a final outcome. |
+| **Customer lane scheduler** | Splits each partition into per-customer lanes, with one in-flight event per customer and parallelism across customers. This is what keeps per-customer order without blocking unrelated customers. |
+| **Schema validator** | Parses and validates the CloudEvents envelope (the canonical `id`) and `data` against the AWS Glue Schema Registry. |
+| **Dedup / delivery-ledger lookup** | Looks up the CloudEvents `id` in `delivery_ledger`. An event that is already terminal or parked is marked done, with no new provider call. |
+| **Event transformer** | Resolves the template version from the Template catalog cache, checks placeholders and consent, and builds the provider request. |
+| **Circuit breaker / Rate limiter client** | Takes a token per HTTP attempt from the tenant's ElastiCache Redis bucket (90 rps, burst 10), with AIMD on 429. The circuit opens on a provider outage. |
+| **Provider API client** | HTTPS with OAuth2, `Idempotency-Key`, the optional `sequence` (dispatchSeq), and a 5 s timeout. Classifies responses: 2xx, 429, 5xx, and 409 by provider code. |
+| **Retry scheduler** | In-lane back-off (1 s up to 60 s, full jitter, 8 attempts or 10 min, frozen while the circuit is open). On exhaustion it hands over to the parked-customer manager. |
+| **Parked-customer manager** | Parks a customer on a permanent failure or retry exhaustion, holds that customer's later events in `parked_event`, and drains them in offset order on release. Only the partition owner drains. |
+| **Outbox publisher** | Publishes committed `outbox` rows (results and DLQ copies) to Kafka in order. Bounded by a cap, with back-pressure at 80% ([04 §4.10](04-event-contracts-and-json.md#410-data-models-aurora-postgresql-pseudo-ddl)). |
+| **Aurora PostgreSQL** | The system of record for event state. Holds `delivery_ledger`, `customer_state` and `partition_lease`; the parked customer store (`parked_customer`) and parked event store (`parked_event`); the transactional `outbox`; and the append-only `operator_audit`. |
+| **ElastiCache Redis** | Token buckets for the rate limiter, one per tenant (atomic Lua script). |
+| **AWS Glue Schema Registry** | Input and result schemas, with BACKWARD compatibility. |
+| **AWS Secrets Manager + AWS KMS** | Per-tenant OAuth2 client credentials, and encryption keys for Aurora, MSK and Redis. |
+| **Output topics** | `contact.delivery-results.v1` (results, keyed by customerId) and `contact.events.dlq.v1` (an audit copy only, never re-consumed into the provider). |
+| **Operator API + replay controls** | Tenant-scoped RETRY, REPLACE, SKIP and REDELIVER. Approvals, dry runs, and every action written to `operator_audit`. |
 
-**Trust boundaries:** CRM → MSK, where only the CRM principal can produce; adapter → provider, over public HTTPS with OAuth2 and a fixed egress IP; and operator → Operator API, using SSO with RBAC. All internal hops use workload identity (IRSA) and TLS. Data at rest is encrypted with KMS.
+**Trust boundaries:**
+- **CRM → MSK:** only the CRM principal can produce.
+- **Adapter → provider:** public HTTPS with OAuth2 from a fixed egress IP.
+- **Operator → Operator API:** SSO with tenant-scoped RBAC.
+- **Internal hops:** IRSA workload identity and TLS. Data at rest is encrypted with AWS KMS.
