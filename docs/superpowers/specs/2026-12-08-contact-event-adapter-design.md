@@ -120,7 +120,7 @@ AWS, chosen as the cloud:
 |---|---|---|
 | Permanent, event-level | Schema invalid, unknown template, missing parameter, sequence regression, provider 400/404/422 | No retry. **Park the customer** with that event blocking. Write a non-terminal `REJECTED` result and a DLQ audit copy to the outbox in the same transaction. |
 | Business outcome | Consent not GRANTED | Terminal `SUPPRESSED_NO_CONSENT`. Customer not parked. |
-| Transient, event-level | Timeout, single 5xx, 409 conflict | Retry in the lane with exponential back-off and full jitter (1 s, 2 s, 4 s … capped at 60 s), up to 8 attempts or 10 minutes. Then park the customer with reason `RETRY_EXHAUSTED`, which the parked scheduler retries automatically every 5 minutes. |
+| Transient, event-level | Timeout, single 5xx, 409 conflict | Retry in the lane with exponential back-off and full jitter (1 s, 2 s, 4 s … capped at 60 s), up to 8 attempts or 10 minutes. Then park the customer with reason `RETRY_EXHAUSTED`. The parked scheduler retries it automatically every 5 minutes with the same `Idempotency-Key`, **for at most 24 h** (the key-retention window, A3). After that it becomes operator-only, because a resend after the key has expired could duplicate. |
 | Provider throttling | 429 | Honour `Retry-After`. The tenant's bucket drops its rate multiplicatively (×0.5) and recovers additively. No attempt is consumed. |
 | Provider outage | 5xx, timeouts, connection errors on more than 50% of at least 20 calls in 30 s | **Circuit OPEN** for the tenant. Lanes for that tenant wait, and once buffers fill the partitions pause. One half-open probe runs every 30 s. Nothing is parked or dead-lettered, and the outage backlog stays in Kafka. On close, the token bucket ramps delivery back up. |
 
@@ -130,7 +130,7 @@ AWS, chosen as the cloud:
 
 ### 7.4 Deduplication and idempotency
 
-- **`delivery_ledger`** (PK `event_id`): `customer_id, tenant_id, payload_sha256, template_version, status, attempts, provider_message_id, last_error_code, partition, offset, version, created_at, updated_at`. Statuses: `RECEIVED → IN_FLIGHT → DELIVERED | SUPPRESSED_NO_CONSENT | REJECTED | PARKED | SKIPPED`. `REJECTED` and `PARKED` may later move on to `IN_FLIGHT` (on release) or to `SKIPPED`. Each change is a conditional, epoch-fenced `UPDATE … WHERE version = :v`, and `version` goes up by 1 on every transition.
+- **`delivery_ledger`** (PK `event_id`): `customer_id, tenant_id, payload_sha256, template_version, status, attempts, provider_message_id, last_error_code, partition, offset, version, created_at, updated_at`. Statuses: `RECEIVED → IN_FLIGHT → DELIVERED | SUPPRESSED_NO_CONSENT | REJECTED | PARKED | SKIPPED`. `REJECTED` and `PARKED` may later move on to `IN_FLIGHT` (on release) or to `SKIPPED`. Each change is a conditional, epoch-fenced `UPDATE … WHERE version = :v`, and `version` goes up by 1 on every transition. RECEIVED = 1, so a DELIVERED result has transitionSeq ≥ 3.
 - **Transition sequence and result identity.** Each transition of an event writes one result, carrying `transitionSeq` equal to the new ledger `version`, with `resultId = UUIDv5(namespace, eventId + ":" + transitionSeq)`. The same event can produce several results (for example REJECTED, then later DELIVERED). Each has a distinct, deterministic ID, and a republished duplicate of the same transition has the same ID. Consumers keep the result with the **highest `transitionSeq` per `eventId`** as current.
 - **A crash after the provider returns 2xx but before the ledger and outbox transaction** means the ledger is still at `IN_FLIGHT`. The new or restarted owner reconciles by re-sending with the same `Idempotency-Key` (§7.2, rule 3), and the provider returns the original outcome (A3).
 - **A crash after that transaction commits:** the result is already in the outbox and will be published. Redelivery of the input event finds a ledger state that is terminal or parked, and does nothing. **No gap between Aurora and Kafka remains, for results or for the DLQ.**
@@ -179,16 +179,21 @@ AWS, chosen as the cloud:
 
 ### 7.8 Operator API (contract excerpt)
 
+Every path is **tenant-scoped**, and RBAC checks the token's `tenants` claim against `{tenantId}`:
+
 ```
-GET  /v1/parked?tenantId=&reason=&olderThan=     (role: adapter-viewer)
-GET  /v1/parked/{customerId}                     (redacted payloads)
-POST /v1/parked/{customerId}/retry               (role: adapter-operator)
-POST /v1/parked/{customerId}/replace  {eventId, correctedPayload, reason}  (operator + approver)
-POST /v1/parked/{customerId}/skip     {eventId, reason}                    (operator + approver)
-POST /v1/replays {mode, from, to, filter, dryRun, reason}                  (operator + approver)
+GET  /v1/tenants/{tenantId}/parked?reason=&templateId=&olderThan=   (role: adapter-viewer)
+GET  /v1/tenants/{tenantId}/parked/{customerId}                     (redacted payloads)
+POST /v1/tenants/{tenantId}/parked/{customerId}/retry               (role: adapter-operator)
+POST /v1/tenants/{tenantId}/parked/{customerId}/replace  {eventId, correctedPayload, reason}  (operator + approver)
+POST /v1/tenants/{tenantId}/parked/{customerId}/skip     {eventId, reason}                    (operator + approver)
+POST /v1/tenants/{tenantId}/parked:retry {reasonCode, templateId, parkedBefore, dryRun, reason}  (bulk; operator + approver)
+POST /v1/tenants/{tenantId}/replays {mode, from, to, filter, dryRun, reason}                  (operator + approver)
 ```
 
-Errors: `404 CUSTOMER_NOT_PARKED`, `409 RELEASE_IN_PROGRESS`, `412 VERSION_MISMATCH`, `422 CORRECTED_PAYLOAD_INVALID`, `403 APPROVAL_REQUIRED`.
+**Release Idempotency-Key:** when the blocking event's prior outcome is known-final (it never reached the provider, or the provider returned a final 4xx), an operator RETRY or REPLACE sends `Idempotency-Key = eventId:releaseId`. Reusing `eventId` would return the cached 4xx. When the outcome is unknown (`RETRY_EXHAUSTED` after a timeout), the key stays `eventId`. SKIP never calls the provider.
+
+Errors: `403 TENANT_NOT_AUTHORISED`, `404 CUSTOMER_NOT_PARKED`, `409 RELEASE_IN_PROGRESS`, `412 VERSION_MISMATCH`, `422 CORRECTED_PAYLOAD_INVALID`, `403 APPROVAL_REQUIRED`.
 
 ## 8. Contracts
 
@@ -210,7 +215,7 @@ Topic `contact.delivery-results.v1`, keyed by customerId. `id` = resultId = `UUI
 - `terminal`: boolean, fixed by status (table below)
 - `parked`: boolean
 - `templateVersion`
-- `reason { code, category: VALIDATION | CONSENT | PROVIDER_PERMANENT | RETRY_EXHAUSTED | SEQUENCE | OPERATOR, retryable, detail }`
+- `reason { code, category: VALIDATION | CONSENT | PROVIDER_PERMANENT | RETRY_EXHAUSTED | SEQUENCE | ORDERING | OPERATOR, retryable, detail }`
 - `blockedByEventId`
 - `provider { messageId, httpStatus }`
 - `attempts`, `firstAttemptAt`, `completedAt`
@@ -229,7 +234,7 @@ Topic `contact.delivery-results.v1`, keyed by customerId. `id` = resultId = `UUI
 
 Every event eventually reaches exactly one terminal status. Consumers treat the highest `transitionSeq` per `eventId` as current.
 
-**Error codes:** `SCHEMA_INVALID`, `UNSUPPORTED_VERSION`, `TEMPLATE_UNKNOWN`, `TEMPLATE_CHANNEL_MISMATCH`, `TEMPLATE_PARAM_MISSING`, `PAYLOAD_TOO_LARGE`, `CONSENT_NOT_GRANTED`, `PROVIDER_REJECTED_4XX`, `RETRY_EXHAUSTED`, `SEQUENCE_REGRESSION`, `DUPLICATE_CONFLICT`, `SKIPPED_BY_OPERATOR` (12 codes).
+**Error codes:** `SCHEMA_INVALID`, `UNSUPPORTED_VERSION`, `TEMPLATE_UNKNOWN`, `TEMPLATE_CHANNEL_MISMATCH`, `TEMPLATE_PARAM_MISSING`, `PAYLOAD_TOO_LARGE`, `CONSENT_NOT_GRANTED`, `PROVIDER_REJECTED_4XX`, `RETRY_EXHAUSTED`, `SEQUENCE_REGRESSION`, `DUPLICATE_CONFLICT`, `SKIPPED_BY_OPERATOR`, `HELD_BEHIND_BLOCKER` (reason for held PARKED events, category ORDERING; 13 codes).
 
 The final deliverable shows sample JSON for E1 (`DELIVERED`), E2 (`REJECTED`, parked) and E3 (`PARKED`, blocked by E2).
 
