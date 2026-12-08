@@ -3,7 +3,9 @@
     "mermaid": 0,
     "mustContain": [
       "docs/brief.md",
-      "npm run check"
+      "npm run check",
+      "submission/Final-Submission.pdf",
+      "P1"
     ]
   },
   "docs/01-component-diagram.md": {
@@ -164,7 +166,15 @@
     "mustContain": [
       "C123",
       "Back-pressure design",
-      "900 rps"
+      "900 rps",
+      "Final checklist",
+      "IDEMPOTENCY_IN_PROGRESS",
+      "REDELIVER",
+      "Final-Submission.pdf",
+      "14 error and reason codes",
+      "P1",
+      "dispatchSeq",
+      "250,000"
     ]
   },
   "docs/assets/01-component-diagram.svg": {

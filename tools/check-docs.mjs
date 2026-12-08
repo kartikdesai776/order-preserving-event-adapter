@@ -99,6 +99,7 @@ function briefCoverage() {
 function consistency() {
   for (const f of readdirSync('docs').filter((n) => /^0\d-.*\.md$/.test(n)).map((n) => join('docs', n))) {
     readFileSync(f, 'utf8').split('\n').forEach((line, i) => {
+      if (/\b13 (error|codes)/.test(line)) fail(f, `line ${i + 1}: stale code count (there are 14 error and reason codes)`);
       if (line.includes('retry-1m') && !line.includes('Rejected')) fail(f, `line ${i + 1}: retry topics are only allowed in the rejected-approach note`);
       if (/100 (rps|requests\/s)/.test(line) && !line.includes('per tenant')) fail(f, `line ${i + 1}: provider limit must say "per tenant" (working rate is 90 rps)`);
     });
