@@ -1,0 +1,11 @@
+@page { size: A4; margin: 15mm; }
+body { font-family: "Segoe UI", Arial, sans-serif; font-size: 10pt; line-height: 1.28; color: #111; margin: 0; }
+h1 { font-size: 13pt; margin: 0 0 4px; }
+h2 { font-size: 11pt; margin: 8px 0 3px; border-bottom: 1px solid #bbb; }
+p, ul, ol { margin: 2px 0 4px; }
+ul, ol { padding-left: 16px; }
+li { margin: 0; }
+table { border-collapse: collapse; width: 100%; font-size: 9pt; margin: 3px 0 5px; }
+th, td { border: 1px solid #bbb; padding: 1px 4px; vertical-align: top; text-align: left; }
+th { background: #eee; }
+code { font-family: Consolas, monospace; font-size: 8.8pt; }

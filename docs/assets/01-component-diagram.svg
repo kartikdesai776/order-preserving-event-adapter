@@ -1,0 +1,158 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1460 900" width="1460" height="900" font-family="Segoe UI, Arial, sans-serif" font-size="13">
+  <title>Contact Event Adapter component diagram</title>
+  <defs>
+    <marker id="am" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1f4e8c"/></marker>
+    <marker id="as" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#555"/></marker>
+    <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#b83232"/></marker>
+    <style>
+      .grp{fill:#fafafa;stroke:#9aa5b1;stroke-width:1.2;rx:10}
+      .gt{font-weight:700;font-size:14px;fill:#243b53}
+      .core{fill:#e8f1fb;stroke:#2b6cb0;stroke-width:1.4}
+      .ctl{fill:#fdecec;stroke:#c53030;stroke-width:1.4}
+      .store{fill:#eef7ee;stroke:#2f855a;stroke-width:1.4}
+      .kafka{fill:#fff4e5;stroke:#d9822b;stroke-width:1.4}
+      .ext{fill:#f1f1f1;stroke:#777;stroke-width:1.4;stroke-dasharray:5 3}
+      .n{font-weight:600;fill:#102a43}
+      .s{font-size:11.5px;fill:#486581}
+      .main{fill:none;stroke:#1f4e8c;stroke-width:2.6;marker-end:url(#am)}
+      .sup{fill:none;stroke:#555;stroke-width:1.3;marker-end:url(#as)}
+      .park{fill:none;stroke:#b83232;stroke-width:1.5;marker-end:url(#ar)}
+      .cfg{fill:none;stroke:#777;stroke-width:1.2;stroke-dasharray:5 4;marker-end:url(#as)}
+      .lbl{font-size:11px;fill:#334e68}
+      .num{fill:#1f4e8c}
+      .numt{fill:#fff;font-size:11px;font-weight:700}
+    </style>
+  </defs>
+
+  <!-- ============ GROUPS ============ -->
+  <rect class="grp" x="20" y="60" width="200" height="290" rx="10"/>
+  <text class="gt" x="34" y="84">Input</text>
+  <rect class="grp" x="250" y="60" width="655" height="740" rx="10"/>
+  <text class="gt" x="264" y="84">Contact Event Adapter · consumer group contact-adapter.&lt;tenantId&gt; · pods on Amazon EKS</text>
+  <rect class="grp" x="930" y="200" width="250" height="465" rx="10"/>
+  <text class="gt" x="944" y="224">Supporting infrastructure</text>
+  <rect class="grp" x="1205" y="60" width="235" height="830" rx="10"/>
+  <text class="gt" x="1219" y="84">Output</text>
+
+  <!-- ============ INPUT ============ -->
+  <rect class="ext" x="40" y="100" width="160" height="50" rx="6"/>
+  <text class="n" x="120" y="121" text-anchor="middle">CRM</text>
+  <text class="s" x="120" y="139" text-anchor="middle">(Out of scope)</text>
+  <path class="kafka" d="M40,200 a80,12 0 0,1 160,0 v100 a80,12 0 0,1 -160,0 z"/>
+  <path d="M40,200 a80,12 0 0,0 160,0" fill="none" stroke="#d9822b" stroke-width="1.4"/>
+  <text class="n" x="120" y="232" text-anchor="middle">MSK input topic</text>
+  <text class="s" x="120" y="250" text-anchor="middle">crm.contact-events.v1</text>
+  <text class="s" x="120" y="266" text-anchor="middle">48 partitions</text>
+  <text class="s" x="120" y="282" text-anchor="middle">partition key = customerId</text>
+
+  <!-- ============ ADAPTER: main column ============ -->
+  <g>
+    <rect class="core" x="500" y="100" width="230" height="46" rx="6"/><text class="n" x="615" y="120" text-anchor="middle">Kafka consumer group</text><text class="s" x="615" y="137" text-anchor="middle">CooperativeSticky · low-watermark commit</text>
+    <rect class="core" x="500" y="170" width="230" height="46" rx="6"/><text class="n" x="615" y="190" text-anchor="middle">Customer lane scheduler</text><text class="s" x="615" y="207" text-anchor="middle">1 lane per customerId · 1 in flight</text>
+    <rect class="core" x="500" y="240" width="230" height="46" rx="6"/><text class="n" x="615" y="260" text-anchor="middle">Schema validator</text><text class="s" x="615" y="277" text-anchor="middle">envelope + data · canonical id</text>
+    <rect class="core" x="500" y="310" width="230" height="46" rx="6"/><text class="n" x="615" y="330" text-anchor="middle">Dedup / delivery-ledger lookup</text><text class="s" x="615" y="347" text-anchor="middle">by CloudEvents id</text>
+    <rect class="core" x="500" y="380" width="230" height="46" rx="6"/><text class="n" x="615" y="400" text-anchor="middle">Event transformer</text><text class="s" x="615" y="417" text-anchor="middle">Template catalog cache · consent</text>
+    <rect class="core" x="500" y="450" width="230" height="46" rx="6"/><text class="n" x="615" y="470" text-anchor="middle">Circuit breaker</text><text class="s" x="615" y="487" text-anchor="middle">per tenant</text>
+    <rect class="core" x="500" y="520" width="230" height="46" rx="6"/><text class="n" x="615" y="540" text-anchor="middle">Rate limiter client</text><text class="s" x="615" y="557" text-anchor="middle">1 token per HTTP attempt · AIMD on 429</text>
+    <rect class="core" x="500" y="590" width="230" height="46" rx="6"/><text class="n" x="615" y="610" text-anchor="middle">Provider API client</text><text class="s" x="615" y="627" text-anchor="middle">Idempotency-Key · dispatchSeq · 5 s</text>
+    <rect class="core" x="500" y="710" width="230" height="46" rx="6"/><text class="n" x="615" y="730" text-anchor="middle">Outbox publisher</text><text class="s" x="615" y="747" text-anchor="middle">per owned partition · outbox_id order</text>
+  </g>
+  <!-- ADAPTER: control column -->
+  <rect class="ctl" x="270" y="330" width="200" height="60" rx="6"/><text class="n" x="370" y="353" text-anchor="middle">Parked-customer manager</text><text class="s" x="370" y="371" text-anchor="middle">park · hold · owner-only</text><text class="s" x="370" y="385" text-anchor="middle">ordered drain</text>
+  <rect class="ctl" x="270" y="590" width="200" height="56" rx="6"/><text class="n" x="370" y="611" text-anchor="middle">Retry scheduler</text><text class="s" x="370" y="628" text-anchor="middle">back-off + jitter, 8 tries / 10 min</text><text class="s" x="370" y="641" text-anchor="middle">frozen while circuit open</text>
+
+  <!-- ============ INFRA ============ -->
+  <rect class="store" x="950" y="240" width="210" height="46" rx="6"/><text class="n" x="1055" y="260" text-anchor="middle">AWS Glue Schema Registry</text><text class="s" x="1055" y="277" text-anchor="middle">BACKWARD compatibility</text>
+  <path class="store" d="M950,312 a105,12 0 0,1 210,0 v196 a105,12 0 0,1 -210,0 z"/>
+  <path d="M950,312 a105,12 0 0,0 210,0" fill="none" stroke="#2f855a" stroke-width="1.4"/>
+  <text class="n" x="1055" y="344" text-anchor="middle">Aurora PostgreSQL</text>
+  <text class="s" x="1055" y="364" text-anchor="middle">delivery_ledger · customer_state</text>
+  <text class="s" x="1055" y="382" text-anchor="middle">partition_lease</text>
+  <text class="s" x="1055" y="404" text-anchor="middle">parked_customer (store)</text>
+  <text class="s" x="1055" y="422" text-anchor="middle">parked_event (store)</text>
+  <text class="s" x="1055" y="444" text-anchor="middle">outbox (transactional)</text>
+  <text class="s" x="1055" y="466" text-anchor="middle">operator_audit (append-only)</text>
+  <text class="s" x="1055" y="492" text-anchor="middle">system of record for state</text>
+  <path class="store" d="M950,532 a105,10 0 0,1 210,0 v34 a105,10 0 0,1 -210,0 z"/>
+  <path d="M950,532 a105,10 0 0,0 210,0" fill="none" stroke="#2f855a" stroke-width="1.4"/>
+  <text class="n" x="1055" y="553" text-anchor="middle">ElastiCache Redis</text><text class="s" x="1055" y="569" text-anchor="middle">token bucket 90 rps / tenant</text>
+  <rect class="store" x="950" y="600" width="210" height="46" rx="6"/><text class="n" x="1055" y="620" text-anchor="middle">Secrets Manager + KMS</text><text class="s" x="1055" y="637" text-anchor="middle">OAuth2 credentials · encryption keys</text>
+
+  <!-- ============ OUTPUT ============ -->
+  <rect class="ctl" x="1222" y="100" width="200" height="66" rx="6"/><text class="n" x="1322" y="122" text-anchor="middle">Operator API</text><text class="s" x="1322" y="140" text-anchor="middle">replay controls: RETRY · REPLACE</text><text class="s" x="1322" y="156" text-anchor="middle">SKIP · REDELIVER (tenant RBAC)</text>
+  <rect class="ext" x="1222" y="645" width="200" height="56" rx="6"/><text class="n" x="1322" y="667" text-anchor="middle">External messaging provider</text><text class="s" x="1322" y="685" text-anchor="middle">(Out of scope) 100 req/s per tenant</text>
+  <path class="kafka" d="M1222,772 a100,10 0 0,1 200,0 v30 a100,10 0 0,1 -200,0 z"/>
+  <path d="M1222,772 a100,10 0 0,0 200,0" fill="none" stroke="#d9822b" stroke-width="1.4"/>
+  <text class="n" x="1322" y="796" text-anchor="middle">contact.delivery-results.v1</text>
+  <path class="kafka" d="M1222,838 a100,10 0 0,1 200,0 v30 a100,10 0 0,1 -200,0 z"/>
+  <path d="M1222,838 a100,10 0 0,0 200,0" fill="none" stroke="#d9822b" stroke-width="1.4"/>
+  <text class="n" x="1322" y="862" text-anchor="middle">contact.events.dlq.v1</text>
+
+  <!-- ============ MAIN PATH (thick) ============ -->
+  <path class="main" d="M120,150 V198"/>
+  <path class="main" d="M200,250 H235 V123 H498"/>
+  <path class="main" d="M615,146 V168"/>
+  <path class="main" d="M615,216 V238"/>
+  <path class="main" d="M615,286 V308"/>
+  <path class="main" d="M615,356 V378"/>
+  <path class="main" d="M615,426 V448"/>
+  <path class="main" d="M615,496 V518"/>
+  <path class="main" d="M615,566 V588"/>
+  <path class="main" d="M615,636 V672 H1220"/>
+  <path class="main" d="M730,598 H905 V478 H948"/>
+  <path class="main" d="M948,500 H918 V733 H732"/>
+  <path class="main" d="M580,756 V790 H1220"/>
+  <!-- step numbers -->
+  <g>
+    <circle class="num" cx="134" cy="174" r="9"/><text class="numt" x="134" y="178" text-anchor="middle">1</text>
+    <circle class="num" cx="222" cy="185" r="9"/><text class="numt" x="222" y="189" text-anchor="middle">2</text>
+    <circle class="num" cx="634" cy="157" r="8"/><text class="numt" x="634" y="161" text-anchor="middle">3</text>
+    <circle class="num" cx="634" cy="227" r="8"/><text class="numt" x="634" y="231" text-anchor="middle">4</text>
+    <circle class="num" cx="634" cy="297" r="8"/><text class="numt" x="634" y="301" text-anchor="middle">5</text>
+    <circle class="num" cx="634" cy="367" r="8"/><text class="numt" x="634" y="371" text-anchor="middle">6</text>
+    <circle class="num" cx="634" cy="441" r="8"/><text class="numt" x="634" y="445" text-anchor="middle">7</text>
+    <circle class="num" cx="634" cy="507" r="8"/><text class="numt" x="634" y="511" text-anchor="middle">8</text>
+    <circle class="num" cx="634" cy="577" r="8"/><text class="numt" x="634" y="581" text-anchor="middle">9</text>
+    <circle class="num" cx="1190" cy="662" r="9"/><text class="numt" x="1190" y="666" text-anchor="middle">10</text>
+    <circle class="num" cx="905" cy="530" r="9"/><text class="numt" x="905" y="534" text-anchor="middle">11</text>
+    <circle class="num" cx="918" cy="700" r="9"/><text class="numt" x="918" y="704" text-anchor="middle">12</text>
+    <circle class="num" cx="1190" cy="780" r="9"/><text class="numt" x="1190" y="784" text-anchor="middle">13</text>
+  </g>
+  <text class="lbl" x="760" y="664">HTTPS POST · OAuth2 · TLS 1.2+</text>
+  <text class="lbl" x="742" y="590">2xx → 1 txn: ledger + outbox</text>
+  <text class="lbl" x="760" y="727">unpublished outbox rows</text>
+  <text class="lbl" x="760" y="784">publish result (acks=all)</text>
+
+  <!-- ============ PARKING / RETRY (red) ============ -->
+  <path class="park" d="M500,186 H372 V328"/>
+  <text class="lbl" x="380" y="181">customer parked? hold</text>
+  <path class="park" d="M430,330 V202 H498"/>
+  <text class="lbl" x="436" y="232">ordered</text><text class="lbl" x="436" y="245">drain</text>
+  <path class="park" d="M500,270 H452 V328"/>
+  <text class="lbl" x="456" y="300" transform="rotate(0)">permanent</text><text class="lbl" x="456" y="313">failure</text>
+  <path class="park" d="M470,375 H485 V431 H948"/>
+  <text class="lbl" x="745" y="425">park · hold · result + DLQ rows</text>
+  <path class="park" d="M500,606 H472"/>
+  <path class="park" d="M472,622 H498"/>
+  <text class="lbl" x="474" y="584">timeout/5xx</text>
+  <path class="park" d="M372,590 V392"/>
+  <text class="lbl" x="378" y="490">retries exhausted</text>
+
+  <!-- ============ SUPPORT (thin) ============ -->
+  <path class="cfg" d="M730,263 H948"/><text class="lbl" x="760" y="257">schema lookup</text>
+  <path class="sup" d="M730,333 H948"/><text class="lbl" x="760" y="327">dedup lookup by id</text>
+  <path class="sup" d="M730,543 H948"/><text class="lbl" x="760" y="537">take token</text>
+  <path class="cfg" d="M948,623 H732"/><text class="lbl" x="760" y="617">client secret</text>
+  <path class="sup" d="M1222,133 H1195 V420 H1162"/><text class="lbl" x="1062" y="176">RELEASE_REQUESTED</text><text class="lbl" x="1062" y="190">+ operator_audit row</text>
+  <path class="sup" d="M640,756 V856 H1220"/><text class="lbl" x="760" y="850">DLQ audit copy</text>
+
+  <!-- ============ LEGEND ============ -->
+  <rect x="20" y="380" width="200" height="200" rx="8" fill="#ffffff" stroke="#bcccdc"/>
+  <text class="gt" x="32" y="402">Legend</text>
+  <path class="main" d="M32,424 H80"/><text class="lbl" x="88" y="428">main processing path</text>
+  <path class="park" d="M32,448 H80"/><text class="lbl" x="88" y="452">retry / poison isolation</text>
+  <path class="sup" d="M32,472 H80"/><text class="lbl" x="88" y="476">state read / write</text>
+  <path class="cfg" d="M32,496 H80"/><text class="lbl" x="88" y="500">config / secrets</text>
+  <rect class="ext" x="32" y="512" width="48" height="18" rx="3"/><text class="lbl" x="88" y="525">out of scope</text>
+  <circle class="num" cx="41" cy="553" r="9"/><text class="numt" x="41" y="557" text-anchor="middle">n</text><text class="lbl" x="56" y="557">order of the main path</text>
+</svg>
